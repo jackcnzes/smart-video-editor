@@ -1,0 +1,71 @@
+use std::fs;
+use std::path::PathBuf;
+
+use tauri::ipc::Response;
+
+use crate::media::{self, BackendStatus, MediaInfo};
+
+#[tauri::command]
+pub fn media_backend() -> BackendStatus {
+    media::backend_status()
+}
+
+#[tauri::command]
+pub fn probe_media(path: String) -> Result<MediaInfo, String> {
+    media::probe_path(&path)
+}
+
+#[tauri::command]
+pub fn decode_frame(path: String, time_ms: u64, max_edge: u32) -> Result<Response, String> {
+    let frame = media::decode_rgba_path(&path, time_ms, max_edge)?;
+    Ok(Response::new(media::encode_frame(&frame)))
+}
+
+#[tauri::command]
+pub fn decode_thumb(path: String, time_ms: u64, height: u32) -> Result<Response, String> {
+    let jpeg = media::decode_jpeg_path(&path, time_ms, height)?;
+    Ok(Response::new(jpeg))
+}
+
+#[tauri::command]
+pub fn read_project_file(path: String) -> Result<String, String> {
+    let path = json_file(&path, true)?;
+    let meta = fs::metadata(&path).map_err(|err| err.to_string())?;
+    if meta.len() > 20_000_000 {
+        return Err("工程文件过大".into());
+    }
+    fs::read_to_string(path).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn write_project_file(path: String, contents: String) -> Result<(), String> {
+    if contents.len() > 20_000_000 {
+        return Err("工程文件过大".into());
+    }
+    let path = json_file(&path, false)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err("目录不存在".into());
+        }
+    }
+    fs::write(path, contents).map_err(|err| err.to_string())
+}
+
+fn json_file(raw: &str, must_exist: bool) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("工程路径无效".into());
+    }
+    let path = PathBuf::from(raw);
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "json" {
+        return Err("工程文件需要使用 .json".into());
+    }
+    if must_exist && !path.is_file() {
+        return Err("找不到工程文件".into());
+    }
+    Ok(path)
+}

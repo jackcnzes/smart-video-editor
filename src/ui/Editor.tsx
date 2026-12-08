@@ -1,0 +1,556 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  decodeFrame,
+  decodeThumb,
+  downloadText,
+  isTauri,
+  mediaBackend,
+  pickOpenPath,
+  pickSavePath,
+  pickVideos,
+  probeMedia,
+  readProjectFile,
+  stageLocalFile,
+  writeProjectFile,
+  type BackendStatus,
+} from "../media/client";
+import {
+  deleteClip,
+  emptyProject,
+  importMedia,
+  locateTime,
+  moveClip,
+  nudgeClip,
+  parseProject,
+  serializeProject,
+  splitAt,
+  splitBlocker,
+  totalDuration,
+  trimClip,
+  type Asset,
+  type Project,
+} from "../model/timeline";
+import { WebGLPreview } from "../preview/webglPreview";
+import { fileName, formatTime, stripExtension } from "./format";
+import { NumberField } from "./NumberField";
+import { PreviewPane, type FrameView } from "./PreviewPane";
+import { TimelineView } from "./TimelineView";
+
+const emptyFrame: FrameView = { status: "empty", sourceMs: null, checksum: null, glChecksum: null };
+
+export function Editor() {
+  if (import.meta.env.PROD && !isTauri()) return <DesktopOnly />;
+  return <EditorApp />;
+}
+
+function DesktopOnly() {
+  return (
+    <main className="standalone">
+      <h1>智能剪辑</h1>
+      <p>请在桌面应用里打开这个界面。</p>
+    </main>
+  );
+}
+
+function EditorApp() {
+  const [project, setProject] = useState<Project>(() => emptyProject());
+  const [playheadMs, setPlayheadMs] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [status, setStatus] = useState("准备导入");
+  const [backend, setBackend] = useState<BackendStatus | null>(null);
+  const [thumbs, setThumbs] = useState<Record<string, string[]>>({});
+  const [frame, setFrame] = useState<FrameView>(emptyFrame);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const importRef = useRef<HTMLInputElement>(null);
+  const openRef = useRef<HTMLInputElement>(null);
+  const previewRef = useRef<WebGLPreview | null>(null);
+  const projectRef = useRef(project);
+  const playheadRef = useRef(playheadMs);
+  const playingRef = useRef(playing);
+  const appliedKey = useRef("");
+  projectRef.current = project;
+  playheadRef.current = playheadMs;
+  playingRef.current = playing;
+  const browserDev = import.meta.env.DEV && !isTauri();
+  const total = totalDuration(project.clips);
+  const selected = project.clips.find((clip) => clip.id === selectedId) ?? null;
+  const selectedAsset = project.assets.find((asset) => asset.id === selected?.assetId) ?? null;
+  const selectedIndex = project.clips.findIndex((clip) => clip.id === selectedId);
+
+  const sourceRequest = useMemo(() => {
+    const located = locateTime(project.clips, playheadMs);
+    if (!located) return null;
+    const asset = project.assets.find((item) => item.id === located.clip.assetId);
+    if (!asset) return null;
+    const frameMs = asset.frameRate > 0 ? 1000 / asset.frameRate : 40;
+    const quant = playing ? 80 : 1;
+    const quantized = playing ? Math.floor(located.sourceMs / quant) * quant : Math.round(located.sourceMs);
+    const sourceMs = Math.max(0, Math.min(quantized, Math.round(asset.durationMs - frameMs)));
+    return { path: asset.path, assetId: asset.id, sourceMs, key: `${asset.path}|${sourceMs}|${playing ? "play" : "still"}` };
+  }, [playheadMs, playing, project]);
+  const requestRef = useRef(sourceRequest);
+  requestRef.current = sourceRequest;
+
+  useEffect(() => {
+    let cancelled = false;
+    mediaBackend()
+      .then((next) => {
+        if (!cancelled) setBackend(next);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBackend({ ok: false, message: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      previewRef.current = new WebGLPreview(canvas);
+      previewRef.current.clear();
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+    return () => {
+      previewRef.current?.destroy();
+      previewRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    let stopped = false;
+    const pump = async () => {
+      while (!stopped) {
+        const request = requestRef.current;
+        if (!request) {
+          if (appliedKey.current !== "") {
+            previewRef.current?.clear();
+            appliedKey.current = "";
+            setFrame(emptyFrame);
+          }
+        } else if (appliedKey.current !== request.key && previewRef.current) {
+          const key = request.key;
+          setFrame((current) => ({ ...current, status: "decoding" }));
+          try {
+            const decoded = await decodeFrame(request.path, request.sourceMs, 640);
+            if (stopped) continue;
+            const latest = requestRef.current;
+            const stillRelevant = Boolean(latest && latest.path === request.path && (playingRef.current || latest.key === key));
+            if (!stillRelevant) continue;
+            const snapshot = previewRef.current.upload(decoded.width, decoded.height, decoded.rgba);
+            appliedKey.current = key;
+            setFrame({
+              status: "ready",
+              sourceMs: request.sourceMs,
+              checksum: snapshot.checksum,
+              glChecksum: snapshot.glChecksum,
+            });
+          } catch (err) {
+            if (stopped) continue;
+            const latest = requestRef.current;
+            if (!latest || latest.key !== key) continue;
+            appliedKey.current = key;
+            setFrame({ status: "error", sourceMs: request.sourceMs, checksum: null, glChecksum: null });
+            setStatus(err instanceof Error ? err.message : String(err));
+          }
+        }
+        await sleep(playingRef.current ? 20 : 50);
+      }
+    };
+    void pump();
+    return () => {
+      stopped = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let frameId = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const delta = now - last;
+      last = now;
+      if (playingRef.current) {
+        const duration = totalDuration(projectRef.current.clips);
+        const next = playheadRef.current + delta;
+        if (next >= duration) {
+          playheadRef.current = duration;
+          setPlayheadMs(duration);
+          setPlaying(false);
+        } else {
+          playheadRef.current = next;
+          setPlayheadMs(next);
+        }
+      }
+      frameId = requestAnimationFrame(tick);
+    };
+    frameId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frameId);
+  }, []);
+
+  useEffect(() => {
+    if (playheadMs > total) setPlayheadMs(total);
+  }, [playheadMs, total]);
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    window.__editor = { getProject: () => projectRef.current };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+      if (event.key === " ") {
+        event.preventDefault();
+        if (totalDuration(projectRef.current.clips) > 0) setPlaying((value) => !value);
+      } else if (event.key === "ArrowLeft") {
+        seek(playheadRef.current - (event.shiftKey ? 1000 : 100));
+      } else if (event.key === "ArrowRight") {
+        seek(playheadRef.current + (event.shiftKey ? 1000 : 100));
+      } else if (event.key === "Backspace" || event.key === "Delete") {
+        const id = projectRef.current.clips.find((clip) => clip.id === selectedId)?.id;
+        if (id) removeClip(id);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedId]);
+
+  function seek(ms: number) {
+    const duration = totalDuration(projectRef.current.clips);
+    const next = Math.min(Math.max(0, Math.round(ms)), duration);
+    playheadRef.current = next;
+    setPlayheadMs(next);
+  }
+
+  async function importFromPath(path: string, name: string) {
+    setStatus(`正在读取 ${name}…`);
+    const info = await probeMedia(path);
+    const existing = projectRef.current.assets.find((asset) => asset.path === path);
+    const asset: Asset = existing ?? {
+      id: crypto.randomUUID(),
+      name,
+      path,
+      durationMs: info.durationMs,
+      width: info.width,
+      height: info.height,
+      frameRate: info.frameRate,
+    };
+    const clipId = crypto.randomUUID();
+    setProject((current) => {
+      const next = importMedia(current, asset, clipId);
+      if (current.assets.length === 0 && current.name === "未命名") {
+        return { ...next, name: stripExtension(name) };
+      }
+      return next;
+    });
+    setSelectedId(clipId);
+    setStatus(`已导入 ${name}`);
+    if (!thumbs[asset.id]) void loadThumbs(asset);
+  }
+
+  async function loadThumbs(asset: Asset) {
+    try {
+      const urls: string[] = [];
+      for (const fraction of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+        const timeMs = Math.max(0, Math.min(Math.round(asset.durationMs * fraction), asset.durationMs - 1));
+        const jpeg = await decodeThumb(asset.path, timeMs, 72);
+        urls.push(URL.createObjectURL(new Blob([new Uint8Array(jpeg)], { type: "image/jpeg" })));
+      }
+      setThumbs((current) => ({ ...current, [asset.id]: urls }));
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function onBrowserFiles(files: File[]) {
+    for (const file of files) {
+      try {
+        const staged = await stageLocalFile(file);
+        await importFromPath(staged, file.name);
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  async function onTauriImport() {
+    try {
+      const paths = await pickVideos();
+      for (const path of paths) await importFromPath(path, fileName(path));
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function onSplit() {
+    try {
+      const rightId = crypto.randomUUID();
+      setPlaying(false);
+      setProject((current) => splitAt(current, playheadRef.current, rightId));
+      setSelectedId(rightId);
+      setStatus("已在播放头剪切");
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function removeClip(id: string) {
+    setPlaying(false);
+    setProject((current) => deleteClip(current, id));
+    setSelectedId((current) => (current === id ? null : current));
+    setStatus("已删除片段");
+  }
+
+  function onReorder(from: number, insertAt: number) {
+    const clip = projectRef.current.clips[from];
+    if (!clip) return;
+    setPlaying(false);
+    setProject((current) => ({ ...current, clips: moveClip(current.clips, from, insertAt) }));
+    setSelectedId(clip.id);
+    setStatus("已调整片段顺序");
+  }
+
+  function nudge(direction: -1 | 1) {
+    if (selectedIndex < 0) return;
+    setPlaying(false);
+    setProject((current) => ({ ...current, clips: nudgeClip(current.clips, selectedIndex, direction) }));
+    setStatus(direction < 0 ? "已前移" : "已后移");
+  }
+
+  async function onSave() {
+    const json = serializeProject(projectRef.current);
+    try {
+      if (isTauri()) {
+        const target = await pickSavePath(`${projectRef.current.name}.json`);
+        if (!target) return;
+        const path = target.endsWith(".json") ? target : `${target}.json`;
+        await writeProjectFile(path, json);
+        setStatus(`已保存 ${path}`);
+      } else {
+        downloadText(`${projectRef.current.name}.json`, json);
+        setStatus("已下载工程 JSON");
+      }
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function openText(raw: string) {
+    const next = parseProject(raw);
+    setProject(next);
+    setPlayheadMs(0);
+    playheadRef.current = 0;
+    setPlaying(false);
+    setSelectedId(next.clips[0]?.id ?? null);
+    appliedKey.current = "";
+    setStatus(`已打开 ${next.name}`);
+    for (const asset of next.assets) {
+      if (!thumbs[asset.id]) void loadThumbs(asset);
+    }
+  }
+
+  async function onTauriOpen() {
+    try {
+      const target = await pickOpenPath();
+      if (!target) return;
+      openText(await readProjectFile(target));
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function onBrowserOpen(file: File | undefined) {
+    if (!file) return;
+    try {
+      openText(await file.text());
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const blocker = splitBlocker(project, playheadMs);
+
+  return (
+    <main className="editor">
+      <header className="toolbar">
+        <div className="brand">
+          <strong>智能剪辑</strong>
+          <span>{project.name}</span>
+        </div>
+        <div className="toolbar-group">
+          {browserDev ? (
+            <>
+              <button type="button" data-testid="import" disabled={!backend?.ok} onClick={() => importRef.current?.click()}>
+                导入
+              </button>
+              <input
+                ref={importRef}
+                className="file-input"
+                data-testid="import-file"
+                type="file"
+                accept=".mp4,.mov,.mkv,.webm,.m4v,.avi,video/*"
+                multiple
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []);
+                  event.target.value = "";
+                  void onBrowserFiles(files);
+                }}
+              />
+            </>
+          ) : (
+            <button type="button" data-testid="import" disabled={!backend?.ok} onClick={() => void onTauriImport()}>
+              导入
+            </button>
+          )}
+          <button type="button" data-testid="split" disabled={blocker !== null} onClick={onSplit}>
+            剪切
+          </button>
+          <button type="button" data-testid="delete" disabled={!selected} onClick={() => selected && removeClip(selected.id)}>
+            删除
+          </button>
+          <button type="button" data-testid="nudge-earlier" disabled={selectedIndex <= 0} onClick={() => nudge(-1)}>
+            前移
+          </button>
+          <button
+            type="button"
+            data-testid="nudge-later"
+            disabled={selectedIndex < 0 || selectedIndex >= project.clips.length - 1}
+            onClick={() => nudge(1)}
+          >
+            后移
+          </button>
+        </div>
+        <div className="toolbar-group transport">
+          <button
+            type="button"
+            className="primary"
+            data-testid="play"
+            disabled={total <= 0}
+            onClick={() => setPlaying((value) => !value)}
+          >
+            {playing ? "暂停" : "播放"}
+          </button>
+          <span className="timecode" data-testid="timecode">
+            {formatTime(playheadMs)} / {formatTime(total)}
+          </span>
+          <NumberField testId="playhead-ms" label="播放头毫秒" value={Math.round(playheadMs)} onCommit={seek} />
+        </div>
+        <div className="toolbar-group">
+          {browserDev ? (
+            <>
+              <button type="button" data-testid="open" onClick={() => openRef.current?.click()}>
+                打开
+              </button>
+              <input
+                ref={openRef}
+                className="file-input"
+                data-testid="open-file"
+                type="file"
+                accept=".json,application/json"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  void onBrowserOpen(file);
+                }}
+              />
+            </>
+          ) : (
+            <button type="button" data-testid="open" onClick={() => void onTauriOpen()}>
+              打开
+            </button>
+          )}
+          <button type="button" data-testid="save" onClick={() => void onSave()}>
+            保存
+          </button>
+        </div>
+      </header>
+      <section className="workspace">
+        <PreviewPane frame={frame} canvasRef={canvasRef} />
+        <aside className="inspector">
+          <h2>素材</h2>
+          {project.assets.length === 0 ? <p className="hint">还没有导入视频。</p> : null}
+          <ul className="assets">
+            {project.assets.map((asset) => (
+              <li key={asset.id}>
+                <span>{asset.name}</span>
+                <small>
+                  {formatTime(asset.durationMs)} · {asset.width}×{asset.height}
+                </small>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const clipId = crypto.randomUUID();
+                    setProject((current) => importMedia(current, asset, clipId));
+                    setSelectedId(clipId);
+                    setStatus(`已把 ${asset.name} 加到时间线末尾`);
+                  }}
+                >
+                  加入时间线
+                </button>
+              </li>
+            ))}
+          </ul>
+          <h2>片段</h2>
+          {selected && selectedAsset ? (
+            <>
+              <p className="hint">
+                {selectedAsset.name} · 素材 {formatTime(selectedAsset.durationMs)}
+              </p>
+              <NumberField
+                testId="in-ms"
+                label="入点毫秒"
+                value={selected.inMs}
+                onCommit={(inMs) => {
+                  setProject((current) => trimClip(current, selected.id, { inMs }));
+                  setStatus("已修改入点");
+                }}
+              />
+              <NumberField
+                testId="out-ms"
+                label="出点毫秒"
+                value={selected.outMs}
+                onCommit={(outMs) => {
+                  setProject((current) => trimClip(current, selected.id, { outMs }));
+                  setStatus("已修改出点");
+                }}
+              />
+            </>
+          ) : (
+            <p className="hint">选择时间线上的片段后可以改入点和出点。</p>
+          )}
+        </aside>
+      </section>
+      <TimelineView
+        clips={project.clips}
+        assets={project.assets}
+        playheadMs={playheadMs}
+        selectedId={selectedId}
+        thumbs={thumbs}
+        onSelect={setSelectedId}
+        onSeek={seek}
+        onTrim={(id, patch) => {
+          setProject((current) => trimClip(current, id, patch));
+        }}
+        onReorder={onReorder}
+      />
+      <footer className="footer">
+        <p data-testid="status">{status}</p>
+        <p data-testid="backend" data-ok={backend?.ok ? "true" : "false"}>
+          {backend?.message ?? "正在检查 FFmpeg…"}
+        </p>
+      </footer>
+    </main>
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}

@@ -1,0 +1,81 @@
+use std::env;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use smart_video_editor_lib::media::{
+    backend_status, decode_jpeg_path, decode_rgba_path, encode_frame, probe_path,
+};
+
+fn main() -> ExitCode {
+    if let Err(err) = run() {
+        eprintln!("{err}");
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("health") => {
+            let status = backend_status();
+            println!(
+                "{}",
+                serde_json::to_string(&status).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        Some("probe") => {
+            let path = flag(&args, "path")?;
+            let info = probe_path(&path)?;
+            println!(
+                "{}",
+                serde_json::to_string(&info).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        Some("frame") => {
+            let path = flag(&args, "path")?;
+            let time_ms = flag_u64(&args, "time-ms")?;
+            let max_edge = flag_u64(&args, "max-edge")? as u32;
+            let frame = decode_rgba_path(&path, time_ms, max_edge)?;
+            write_stdout(&encode_frame(&frame))
+        }
+        Some("thumb") => {
+            let path = flag(&args, "path")?;
+            let time_ms = flag_u64(&args, "time-ms")?;
+            let height = flag_u64(&args, "height")? as u32;
+            let jpeg = decode_jpeg_path(&path, time_ms, height)?;
+            write_stdout(&jpeg)
+        }
+        _ => Err("用法: sve-media health | probe | frame | thumb".into()),
+    }
+}
+
+fn write_stdout(bytes: &[u8]) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    out.write_all(bytes).map_err(|err| err.to_string())?;
+    out.flush().map_err(|err| err.to_string())
+}
+
+fn flag(args: &[String], name: &str) -> Result<String, String> {
+    let key = format!("--{name}");
+    let prefix = format!("--{name}=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == &key {
+            return iter.next().cloned().ok_or_else(|| format!("缺少 {key}"));
+        }
+        if let Some(value) = arg.strip_prefix(&prefix) {
+            return Ok(value.to_string());
+        }
+    }
+    Err(format!("缺少 {key}"))
+}
+
+fn flag_u64(args: &[String], name: &str) -> Result<u64, String> {
+    flag(args, name)?
+        .parse()
+        .map_err(|_| format!("--{name} 不是整数"))
+}
