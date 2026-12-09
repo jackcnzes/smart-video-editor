@@ -34,10 +34,10 @@ pub struct RgbaFrame {
     pub rgba: Vec<u8>,
 }
 
-struct Captured {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct Captured {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 pub fn backend_status() -> BackendStatus {
@@ -235,7 +235,7 @@ fn probe(path: &Path) -> Result<MediaInfo, String> {
     })
 }
 
-fn validate_video(raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn validate_video(raw: &str) -> Result<PathBuf, String> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
         return Err("视频路径无效".into());
     }
@@ -254,13 +254,13 @@ fn validate_video(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn path_arg(path: &Path) -> Result<String, String> {
+pub(crate) fn path_arg(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| "路径不是 UTF-8".into())
 }
 
-fn resolve_tool(name: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_tool(name: &str) -> Result<PathBuf, String> {
     let env_key = match name {
         "ffmpeg" => Some("FFMPEG_PATH"),
         "ffprobe" => Some("FFPROBE_PATH"),
@@ -293,6 +293,14 @@ fn resolve_tool(name: &str) -> Result<PathBuf, String> {
 }
 
 fn run_tool(bin: &Path, args: &[String]) -> Result<Captured, String> {
+    run_tool_timeout(bin, args, Duration::from_secs(45))
+}
+
+pub(crate) fn run_tool_timeout(
+    bin: &Path,
+    args: &[String],
+    limit: Duration,
+) -> Result<Captured, String> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -312,7 +320,7 @@ fn run_tool(bin: &Path, args: &[String]) -> Result<Captured, String> {
         let _ = stderr_pipe.read_to_end(&mut buf);
         buf
     });
-    let status = wait_timeout(&mut child, Duration::from_secs(45))?;
+    let status = wait_timeout(&mut child, limit)?;
     let stdout = out_handle.join().map_err(|_| "读取 FFmpeg 输出失败")?;
     let stderr = err_handle.join().map_err(|_| "读取 FFmpeg 日志失败")?;
     Ok(Captured {
@@ -358,7 +366,7 @@ fn fit_edge(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     (even_dim(scaled_w), even_dim(scaled_h))
 }
 
-fn even_dim(value: u32) -> u32 {
+pub(crate) fn even_dim(value: u32) -> u32 {
     (value.max(2) & !1).max(2)
 }
 
@@ -380,7 +388,7 @@ fn json_u32(value: &serde_json::Value) -> Option<u32> {
         .or_else(|| value.as_f64().map(|number| number.round() as u32))
 }
 
-fn stderr_text(bytes: &[u8]) -> String {
+pub(crate) fn stderr_text(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
     if trimmed.is_empty() {

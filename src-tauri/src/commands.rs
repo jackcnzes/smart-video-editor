@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use tauri::ipc::Response;
 
+use crate::export::{self, ExportReport};
 use crate::media::{self, BackendStatus, MediaInfo};
 
 #[tauri::command]
@@ -25,6 +26,11 @@ pub fn decode_frame(path: String, time_ms: u64, max_edge: u32) -> Result<Respons
 pub fn decode_thumb(path: String, time_ms: u64, height: u32) -> Result<Response, String> {
     let jpeg = media::decode_jpeg_path(&path, time_ms, height)?;
     Ok(Response::new(jpeg))
+}
+
+#[tauri::command]
+pub fn export_movie(project_json: String, output: String) -> Result<ExportReport, String> {
+    export::export_project_json(&project_json, &output)
 }
 
 #[tauri::command]

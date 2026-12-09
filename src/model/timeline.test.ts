@@ -8,11 +8,14 @@ import {
   nudgeClip,
   parseProject,
   serializeProject,
+  setEffect,
+  setZoom,
   splitAt,
   totalDuration,
   trimClip,
   type Asset,
 } from "./timeline";
+import { fitZoom } from "./picture";
 
 const asset: Asset = {
   id: "asset-1",
@@ -31,7 +34,9 @@ function withClip() {
 describe("timeline rough cut", () => {
   it("imports a video as a full-range clip and reuses the same file", () => {
     const project = withClip();
-    expect(project.clips).toEqual([{ id: "clip-1", assetId: "asset-1", inMs: 0, outMs: 4000 }]);
+    expect(project.clips).toEqual([
+      { id: "clip-1", assetId: "asset-1", inMs: 0, outMs: 4000, zoom: null, effect: "none" },
+    ]);
     const again = importMedia(project, { ...asset, id: "other" }, "clip-2");
     expect(again.assets).toHaveLength(1);
     expect(again.clips.map((clip) => clip.id)).toEqual(["clip-1", "clip-2"]);
@@ -84,6 +89,29 @@ describe("timeline rough cut", () => {
     const project = deleteClip(withClip(), "clip-1");
     expect(project.clips).toEqual([]);
     expect(project.assets).toHaveLength(1);
+  });
+
+  it("stores a fitted zoom and effect, and a split keeps both", () => {
+    const zoom = fitZoom(0.5, 0, 1, 1);
+    let project = setEffect(setZoom(withClip(), "clip-1", zoom), "clip-1", "warm");
+    expect(project.clips[0].zoom).toEqual(zoom);
+    project = splitAt(project, 2000, "clip-2");
+    expect(project.clips.every((clip) => clip.effect === "warm" && clip.zoom?.x === 0.5)).toBe(true);
+    expect(setZoom(project, "clip-2", null).clips[1].zoom).toBeNull();
+    expect(() => setZoom(project, "clip-2", { x: 0, y: 0, w: 0.01, h: 0.01 })).toThrow(/太小/);
+  });
+
+  it("loads a phase 1 project that has no zoom or effect", () => {
+    const raw = JSON.stringify({
+      version: 1,
+      name: "旧工程",
+      assets: [asset],
+      clips: [{ id: "clip-1", assetId: "asset-1", inMs: 0, outMs: 4000 }],
+    });
+    expect(parseProject(raw).clips[0]).toMatchObject({ zoom: null, effect: "none" });
+    const broken = JSON.parse(raw) as { clips: Array<Record<string, unknown>> };
+    broken.clips[0].effect = "sparkle";
+    expect(() => parseProject(JSON.stringify(broken))).toThrow(/效果/);
   });
 
   it("round-trips the project file and rejects a bad version", () => {

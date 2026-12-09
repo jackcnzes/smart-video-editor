@@ -38,6 +38,29 @@ export async function decodeFrame(path: string, timeMs: number, maxEdge: number)
   return parseRgbaFrame(bytes);
 }
 
+export type ExportReport = {
+  output: string;
+  durationMs: number;
+  width: number;
+  height: number;
+};
+
+export async function exportMovie(projectJson: string, output?: string): Promise<ExportReport> {
+  if (isTauri()) {
+    if (!output) throw new Error("缺少导出路径");
+    return invoke<ExportReport>("export_movie", { projectJson, output });
+  }
+  return requestJson<ExportReport>("/api/export", { projectJson, output });
+}
+
+export async function pickExportPath(defaultPath: string): Promise<string | null> {
+  const selected = await save({
+    defaultPath,
+    filters: [{ name: "MP4", extensions: ["mp4"] }],
+  });
+  return selected ?? null;
+}
+
 export async function decodeThumb(path: string, timeMs: number, height: number): Promise<Uint8Array> {
   if (isTauri()) return invokeBytes("decode_thumb", { path, timeMs, height });
   return requestBytes("/api/thumb", { path, timeMs, height });
