@@ -54,6 +54,18 @@ async function handle(pathname: string, req: IncomingMessage, res: ServerRespons
     );
     return;
   }
+  if (pathname === "/api/export" && req.method === "POST") {
+    const body = await readJson(req);
+    if (typeof body.projectJson !== "string" || body.projectJson.length === 0) throw new Error("缺少工程");
+    const dir = path.join(os.tmpdir(), "smart-video-editor-export");
+    fs.mkdirSync(dir, { recursive: true });
+    const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const projectPath = path.join(dir, `${id}.json`);
+    const output = typeof body.output === "string" && body.output.length > 0 ? body.output : path.join(dir, `${id}.mp4`);
+    fs.writeFileSync(projectPath, body.projectJson);
+    await runMedia(res, ["export", "--project", projectPath, "--output", output], "json");
+    return;
+  }
   if (pathname === "/api/stage" && req.method === "POST") {
     const staged = await stageFile(req);
     sendJson(res, { path: staged });

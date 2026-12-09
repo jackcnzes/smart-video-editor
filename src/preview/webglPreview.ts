@@ -1,3 +1,4 @@
+import type { Effect, PictureView, Zoom } from "../model/picture";
 import { frameChecksum } from "./checksum";
 
 export type PreviewSnapshot = {
@@ -5,7 +6,10 @@ export type PreviewSnapshot = {
   height: number;
   checksum: number;
   glChecksum: number;
+  pixel: [number, number, number];
 };
+
+const FULL_FRAME: PictureView = { zoom: null, effect: "none" };
 
 const VERTEX = `#version 300 es
 in vec2 aPos;
@@ -20,8 +24,22 @@ precision mediump float;
 in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uTex;
+uniform vec4 uCrop;
+uniform int uEffect;
 void main() {
-  fragColor = texture(uTex, vUv);
+  vec2 uv = (uCrop.x == 0.0 && uCrop.y == 0.0 && uCrop.z == 1.0 && uCrop.w == 1.0)
+    ? vUv
+    : clamp(uCrop.xy + vUv * uCrop.zw, 0.0, 1.0);
+  vec4 color = texture(uTex, uv);
+  if (uEffect == 1) {
+    color.rgb *= 0.55;
+  } else if (uEffect == 2) {
+    float luma = dot(color.rgb, vec3(0.299, 0.587, 0.114));
+    color.rgb = vec3(luma);
+  } else if (uEffect == 3) {
+    color.rgb = clamp(color.rgb * vec3(1.12, 1.0, 0.82), 0.0, 1.0);
+  }
+  fragColor = color;
 }`;
 
 export class WebGLPreview {
@@ -30,6 +48,7 @@ export class WebGLPreview {
   private texture: WebGLTexture;
   private vertexBuffer: WebGLBuffer;
   private hasFrame = false;
+  private view: PictureView = FULL_FRAME;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
@@ -47,7 +66,7 @@ export class WebGLPreview {
     canvas.dataset.webgl = "2";
   }
 
-  upload(width: number, height: number, rgba: Uint8Array): PreviewSnapshot {
+  upload(width: number, height: number, rgba: Uint8Array, view: PictureView = FULL_FRAME): PreviewSnapshot {
     const gl = this.gl;
     this.resize(width, height);
     gl.viewport(0, 0, width, height);
@@ -55,15 +74,15 @@ export class WebGLPreview {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
     this.hasFrame = true;
-    this.draw();
-    const pixels = new Uint8Array(width * height * 4);
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    return {
-      width,
-      height,
-      checksum: frameChecksum(rgba, width, height, "top"),
-      glChecksum: frameChecksum(pixels, width, height, "bottom"),
-    };
+    this.view = view;
+    return this.readback(frameChecksum(rgba, width, height, "top"));
+  }
+
+  present(view: PictureView): { glChecksum: number; pixel: [number, number, number] } | null {
+    if (!this.hasFrame || this.canvas.width < 2 || this.canvas.height < 2) return null;
+    this.view = view;
+    const shot = this.readback(0);
+    return { glChecksum: shot.glChecksum, pixel: shot.pixel };
   }
 
   clear(): void {
@@ -102,10 +121,67 @@ export class WebGLPreview {
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     const sampler = gl.getUniformLocation(this.program, "uTex");
     gl.uniform1i(sampler, 0);
+    const crop = gl.getUniformLocation(this.program, "uCrop");
+    const [x, y, w, h] = cropOf(this.view.zoom);
+    gl.uniform4f(crop, x, y, w, h);
+    const effect = gl.getUniformLocation(this.program, "uEffect");
+    gl.uniform1i(effect, effectIndex(this.view.effect));
     gl.clearColor(0.05, 0.06, 0.08, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (this.hasFrame) gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
+
+  private readback(checksum: number): PreviewSnapshot {
+    const gl = this.gl;
+    const width = this.canvas.width;
+    const height = this.canvas.height;
+    gl.viewport(0, 0, width, height);
+    this.draw();
+    const pixels = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    return {
+      width,
+      height,
+      checksum,
+      glChecksum: frameChecksum(pixels, width, height, "bottom"),
+      pixel: averageCenter(pixels, width, height),
+    };
+  }
+}
+
+function cropOf(zoom: Zoom | null): [number, number, number, number] {
+  if (!zoom) return [0, 0, 1, 1];
+  return [zoom.x, zoom.y, zoom.w, zoom.h];
+}
+
+function effectIndex(effect: Effect): number {
+  if (effect === "dim") return 1;
+  if (effect === "mono") return 2;
+  if (effect === "warm") return 3;
+  return 0;
+}
+
+function averageCenter(pixels: Uint8Array, width: number, height: number): [number, number, number] {
+  const half = 8;
+  const x0 = Math.max(0, Math.floor(width / 2) - half);
+  const x1 = Math.min(width, Math.floor(width / 2) + half);
+  const y0 = Math.max(0, Math.floor(height / 2) - half);
+  const y1 = Math.min(height, Math.floor(height / 2) + half);
+  let red = 0;
+  let green = 0;
+  let blue = 0;
+  let count = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const index = (y * width + x) * 4;
+      red += pixels[index];
+      green += pixels[index + 1];
+      blue += pixels[index + 2];
+      count += 1;
+    }
+  }
+  if (count === 0) return [0, 0, 0];
+  return [Math.round(red / count), Math.round(green / count), Math.round(blue / count)];
 }
 
 function createProgram(gl: WebGL2RenderingContext): WebGLProgram {

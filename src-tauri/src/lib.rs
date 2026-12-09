@@ -1,4 +1,5 @@
 mod commands;
+pub mod export;
 pub mod media;
 
 pub fn run() {
@@ -9,6 +10,7 @@ pub fn run() {
             commands::probe_media,
             commands::decode_frame,
             commands::decode_thumb,
+            commands::export_movie,
             commands::read_project_file,
             commands::write_project_file,
         ])

@@ -2,6 +2,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use smart_video_editor_lib::export::export_project_file;
 use smart_video_editor_lib::media::{
     backend_status, decode_jpeg_path, decode_rgba_path, encode_frame, probe_path,
 };
@@ -49,7 +50,17 @@ fn run() -> Result<(), String> {
             let jpeg = decode_jpeg_path(&path, time_ms, height)?;
             write_stdout(&jpeg)
         }
-        _ => Err("用法: sve-media health | probe | frame | thumb".into()),
+        Some("export") => {
+            let project = flag(&args, "project")?;
+            let output = flag(&args, "output")?;
+            let report = export_project_file(&project, &output)?;
+            println!(
+                "{}",
+                serde_json::to_string(&report).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        _ => Err("用法: sve-media health | probe | frame | thumb | export".into()),
     }
 }
 

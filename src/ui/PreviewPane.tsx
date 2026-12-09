@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useLayoutEffect, useState, type PointerEvent, type RefObject } from "react";
 import { formatTime } from "./format";
 
 export type FrameView = {
@@ -6,10 +6,23 @@ export type FrameView = {
   sourceMs: number | null;
   checksum: number | null;
   glChecksum: number | null;
+  pixel: [number, number, number] | null;
 };
 
-export function PreviewPane(props: { frame: FrameView; canvasRef: RefObject<HTMLCanvasElement | null> }) {
-  const { frame, canvasRef } = props;
+export type NormRect = { x: number; y: number; w: number; h: number };
+export type NormPoint = { x: number; y: number };
+
+export function PreviewPane(props: {
+  frame: FrameView;
+  canvasRef: RefObject<HTMLCanvasElement | null>;
+  zoomArmed: boolean;
+  zoomDraft: NormRect | null;
+  onZoomDown: (point: NormPoint) => void;
+  onZoomMove: (point: NormPoint) => void;
+  onZoomUp: (point: NormPoint) => void;
+}) {
+  const { frame, canvasRef, zoomArmed, zoomDraft, onZoomDown, onZoomMove, onZoomUp } = props;
+  const box = useDraftBox(canvasRef, zoomDraft);
   return (
     <section className="preview" aria-label="预览">
       <div className="preview-stage">
@@ -20,9 +33,32 @@ export function PreviewPane(props: { frame: FrameView; canvasRef: RefObject<HTML
           data-source-ms={frame.sourceMs ?? ""}
           data-checksum={frame.checksum ?? ""}
           data-gl-checksum={frame.glChecksum ?? ""}
+          data-pixel={frame.pixel ? frame.pixel.join(",") : ""}
           width={16}
           height={9}
         />
+        {zoomArmed ? (
+          <div
+            className="zoom-overlay"
+            data-testid="zoom-overlay"
+            onPointerDown={(event) => {
+              const point = canvasPoint(event, canvasRef.current, false);
+              if (!point) return;
+              event.currentTarget.setPointerCapture(event.pointerId);
+              onZoomDown(point);
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+              const point = canvasPoint(event, canvasRef.current, true);
+              if (point) onZoomMove(point);
+            }}
+            onPointerUp={(event) => {
+              const point = canvasPoint(event, canvasRef.current, true);
+              if (point) onZoomUp(point);
+            }}
+          />
+        ) : null}
+        {box ? <div className="zoom-box" style={box} /> : null}
       </div>
       <p className="preview-meta">
         {frame.status === "ready" && frame.sourceMs !== null
@@ -35,4 +71,35 @@ export function PreviewPane(props: { frame: FrameView; canvasRef: RefObject<HTML
       </p>
     </section>
   );
+}
+
+function useDraftBox(canvasRef: RefObject<HTMLCanvasElement | null>, draft: NormRect | null) {
+  const [box, setBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    const stage = canvas?.parentElement;
+    if (!canvas || !stage || !draft) {
+      setBox(null);
+      return;
+    }
+    const canvasBox = canvas.getBoundingClientRect();
+    const stageBox = stage.getBoundingClientRect();
+    setBox({
+      left: canvasBox.left - stageBox.left + draft.x * canvasBox.width,
+      top: canvasBox.top - stageBox.top + draft.y * canvasBox.height,
+      width: draft.w * canvasBox.width,
+      height: draft.h * canvasBox.height,
+    });
+  }, [canvasRef, draft]);
+  return box;
+}
+
+function canvasPoint(event: PointerEvent<HTMLElement>, canvas: HTMLCanvasElement | null, clamp: boolean): NormPoint | null {
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return null;
+  const x = (event.clientX - rect.left) / rect.width;
+  const y = (event.clientY - rect.top) / rect.height;
+  if (!clamp && (x < 0 || y < 0 || x > 1 || y > 1)) return null;
+  return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
 }

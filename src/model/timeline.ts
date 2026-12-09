@@ -1,5 +1,9 @@
+import { fitZoom, isEffect, type Effect, type PictureView, type Zoom } from "./picture";
+
 export const PROJECT_VERSION = 1;
 export const MIN_CLIP_MS = 100;
+
+export type { Effect, PictureView, Zoom };
 
 export type Asset = {
   id: string;
@@ -16,6 +20,8 @@ export type Clip = {
   assetId: string;
   inMs: number;
   outMs: number;
+  zoom: Zoom | null;
+  effect: Effect;
 };
 
 export type Project = {
@@ -82,6 +88,8 @@ export function importMedia(project: Project, asset: Asset, clipId: string): Pro
     assetId: source.id,
     inMs: 0,
     outMs: Math.round(source.durationMs),
+    zoom: null,
+    effect: "none",
   };
   return {
     ...project,
@@ -113,6 +121,30 @@ export function trimClip(
   const clips = project.clips.slice();
   clips[index] = { ...clip, inMs, outMs };
   return { ...project, clips };
+}
+
+export function setZoom(project: Project, clipId: string, zoom: Zoom | null): Project {
+  const index = project.clips.findIndex((clip) => clip.id === clipId);
+  if (index < 0) throw new Error("找不到片段");
+  const fitted = zoom === null ? null : fitZoom(zoom.x, zoom.y, zoom.x + zoom.w, zoom.y + zoom.h);
+  if (zoom !== null && fitted === null) throw new Error("选区太小");
+  const clips = project.clips.slice();
+  clips[index] = { ...clips[index], zoom: fitted };
+  return { ...project, clips };
+}
+
+export function setEffect(project: Project, clipId: string, effect: Effect): Project {
+  const index = project.clips.findIndex((clip) => clip.id === clipId);
+  if (index < 0) throw new Error("找不到片段");
+  const clips = project.clips.slice();
+  clips[index] = { ...clips[index], effect };
+  return { ...project, clips };
+}
+
+export function pictureAt(clips: Clip[], timeMs: number): PictureView {
+  const located = locateTime(clips, timeMs);
+  if (!located) return { zoom: null, effect: "none" };
+  return { zoom: located.clip.zoom, effect: located.clip.effect };
 }
 
 export function splitBlocker(project: Project, timeMs: number): string | null {
@@ -209,6 +241,8 @@ function parseClip(value: unknown, assets: Asset[]): Clip {
     assetId: requiredString(value.assetId, "片段素材"),
     inMs: requiredInt(value.inMs, "入点"),
     outMs: requiredInt(value.outMs, "出点"),
+    zoom: parseZoom(value.zoom),
+    effect: parseEffect(value.effect),
   };
   const asset = assets.find((item) => item.id === clip.assetId);
   if (!asset) throw new Error("片段引用了不存在的素材");
@@ -216,6 +250,34 @@ function parseClip(value: unknown, assets: Asset[]): Clip {
     throw new Error("片段出入点无效");
   }
   return clip;
+}
+
+function parseZoom(value: unknown): Zoom | null {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) throw new Error("局部放大格式不对");
+  const zoom: Zoom = {
+    x: requiredUnit(value.x),
+    y: requiredUnit(value.y),
+    w: requiredUnit(value.w),
+    h: requiredUnit(value.h),
+  };
+  if (zoom.w < 0.05 || zoom.h < 0.05 || zoom.x + zoom.w > 1.001 || zoom.y + zoom.h > 1.001) {
+    throw new Error("局部放大超出画面");
+  }
+  return zoom;
+}
+
+function parseEffect(value: unknown): Effect {
+  if (value === undefined || value === null) return "none";
+  if (typeof value !== "string" || !isEffect(value)) throw new Error("不支持的渲染效果");
+  return value;
+}
+
+function requiredUnit(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error("局部放大无效");
+  }
+  return value;
 }
 
 function normalizeAsset(asset: Asset): Asset {

@@ -3,8 +3,10 @@ import {
   decodeFrame,
   decodeThumb,
   downloadText,
+  exportMovie,
   isTauri,
   mediaBackend,
+  pickExportPath,
   pickOpenPath,
   pickSavePath,
   pickVideos,
@@ -14,6 +16,7 @@ import {
   writeProjectFile,
   type BackendStatus,
 } from "../media/client";
+import { fitZoom, isEffect, type Effect } from "../model/picture";
 import {
   deleteClip,
   emptyProject,
@@ -22,7 +25,10 @@ import {
   moveClip,
   nudgeClip,
   parseProject,
+  pictureAt,
   serializeProject,
+  setEffect,
+  setZoom,
   splitAt,
   splitBlocker,
   totalDuration,
@@ -33,10 +39,10 @@ import {
 import { WebGLPreview } from "../preview/webglPreview";
 import { fileName, formatTime, stripExtension } from "./format";
 import { NumberField } from "./NumberField";
-import { PreviewPane, type FrameView } from "./PreviewPane";
+import { PreviewPane, type FrameView, type NormPoint, type NormRect } from "./PreviewPane";
 import { TimelineView } from "./TimelineView";
 
-const emptyFrame: FrameView = { status: "empty", sourceMs: null, checksum: null, glChecksum: null };
+const emptyFrame: FrameView = { status: "empty", sourceMs: null, checksum: null, glChecksum: null, pixel: null };
 
 export function Editor() {
   if (import.meta.env.PROD && !isTauri()) return <DesktopOnly />;
@@ -61,6 +67,10 @@ function EditorApp() {
   const [backend, setBackend] = useState<BackendStatus | null>(null);
   const [thumbs, setThumbs] = useState<Record<string, string[]>>({});
   const [frame, setFrame] = useState<FrameView>(emptyFrame);
+  const [zoomArmed, setZoomArmed] = useState(false);
+  const [zoomDraft, setZoomDraft] = useState<NormRect | null>(null);
+  const [exportPath, setExportPath] = useState("");
+  const [exporting, setExporting] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const openRef = useRef<HTMLInputElement>(null);
@@ -91,6 +101,13 @@ function EditorApp() {
   }, [playheadMs, playing, project]);
   const requestRef = useRef(sourceRequest);
   requestRef.current = sourceRequest;
+  const picture = pictureAt(project.clips, playheadMs);
+  const pictureRef = useRef(picture);
+  pictureRef.current = picture;
+  const pictureKey = `${picture.effect}|${
+    picture.zoom ? `${picture.zoom.x},${picture.zoom.y},${picture.zoom.w},${picture.zoom.h}` : ""
+  }`;
+  const zoomDrag = useRef<NormPoint | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -124,6 +141,18 @@ function EditorApp() {
   }, []);
 
   useEffect(() => {
+    const shot = previewRef.current?.present(pictureRef.current);
+    if (!shot) return;
+    setFrame((current) => {
+      if (current.status !== "ready") return current;
+      const samePixel =
+        current.pixel?.[0] === shot.pixel[0] && current.pixel[1] === shot.pixel[1] && current.pixel[2] === shot.pixel[2];
+      if (current.glChecksum === shot.glChecksum && samePixel) return current;
+      return { ...current, glChecksum: shot.glChecksum, pixel: shot.pixel };
+    });
+  }, [pictureKey]);
+
+  useEffect(() => {
     let stopped = false;
     const pump = async () => {
       while (!stopped) {
@@ -143,20 +172,21 @@ function EditorApp() {
             const latest = requestRef.current;
             const stillRelevant = Boolean(latest && latest.path === request.path && (playingRef.current || latest.key === key));
             if (!stillRelevant) continue;
-            const snapshot = previewRef.current.upload(decoded.width, decoded.height, decoded.rgba);
+            const snapshot = previewRef.current.upload(decoded.width, decoded.height, decoded.rgba, pictureRef.current);
             appliedKey.current = key;
             setFrame({
               status: "ready",
               sourceMs: request.sourceMs,
               checksum: snapshot.checksum,
               glChecksum: snapshot.glChecksum,
+              pixel: snapshot.pixel,
             });
           } catch (err) {
             if (stopped) continue;
             const latest = requestRef.current;
             if (!latest || latest.key !== key) continue;
             appliedKey.current = key;
-            setFrame({ status: "error", sourceMs: request.sourceMs, checksum: null, glChecksum: null });
+            setFrame({ status: "error", sourceMs: request.sourceMs, checksum: null, glChecksum: null, pixel: null });
             setStatus(err instanceof Error ? err.message : String(err));
           }
         }
@@ -212,6 +242,10 @@ function EditorApp() {
         seek(playheadRef.current - (event.shiftKey ? 1000 : 100));
       } else if (event.key === "ArrowRight") {
         seek(playheadRef.current + (event.shiftKey ? 1000 : 100));
+      } else if (event.key === "Escape") {
+        setZoomArmed(false);
+        setZoomDraft(null);
+        zoomDrag.current = null;
       } else if (event.key === "Backspace" || event.key === "Delete") {
         const id = projectRef.current.clips.find((clip) => clip.id === selectedId)?.id;
         if (id) removeClip(id);
@@ -374,7 +408,87 @@ function EditorApp() {
     }
   }
 
+  function commitZoom(part: "x" | "y" | "w" | "h", percent: number) {
+    if (!selected) return;
+    const current = selected.zoom ?? { x: 0, y: 0, w: 1, h: 1 };
+    const next = { ...current, [part]: Math.min(100, Math.max(0, percent)) / 100 };
+    const fitted = fitZoom(next.x, next.y, next.x + next.w, next.y + next.h);
+    if (!fitted) {
+      setStatus("选区太小");
+      return;
+    }
+    const clipId = selected.id;
+    setProject((currentProject) => setZoom(currentProject, clipId, fitted));
+    setStatus("已设置局部放大");
+  }
+
+  function onZoomDown(point: NormPoint) {
+    zoomDrag.current = point;
+    setZoomDraft({ x: point.x, y: point.y, w: 0, h: 0 });
+  }
+
+  function onZoomMove(point: NormPoint) {
+    const start = zoomDrag.current;
+    if (!start) return;
+    setZoomDraft(dragRect(start, point));
+  }
+
+  function onZoomUp(point: NormPoint) {
+    const start = zoomDrag.current;
+    zoomDrag.current = null;
+    setZoomDraft(null);
+    setZoomArmed(false);
+    if (!start || !selected) return;
+    const fitted = fitZoom(start.x, start.y, point.x, point.y);
+    if (!fitted) {
+      setStatus("选区太小");
+      return;
+    }
+    const clipId = selected.id;
+    setProject((currentProject) => setZoom(currentProject, clipId, fitted));
+    setStatus("已设置局部放大");
+  }
+
+  function onEffect(value: string) {
+    if (!selected || !isEffect(value)) return;
+    const clipId = selected.id;
+    const effect: Effect = value;
+    setProject((currentProject) => setEffect(currentProject, clipId, effect));
+    setStatus(effect === "none" ? "已取消渲染效果" : "已设置渲染效果");
+  }
+
+  async function onExport() {
+    if (projectRef.current.clips.length === 0 || exporting) return;
+    setPlaying(false);
+    setExporting(true);
+    setStatus("正在导出…");
+    try {
+      let output: string | undefined;
+      if (isTauri()) {
+        const picked = await pickExportPath(`${projectRef.current.name}.mp4`);
+        if (!picked) {
+          setStatus("已取消导出");
+          return;
+        }
+        output = picked.toLowerCase().endsWith(".mp4") ? picked : `${picked}.mp4`;
+      }
+      const report = await exportMovie(serializeProject(projectRef.current), output);
+      setExportPath(report.output);
+      setStatus(`已导出 ${report.output}`);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExporting(false);
+    }
+  }
+
   const blocker = splitBlocker(project, playheadMs);
+  const zoomPercent = {
+    x: Math.round((selected?.zoom?.x ?? 0) * 100),
+    y: Math.round((selected?.zoom?.y ?? 0) * 100),
+    w: Math.round((selected?.zoom?.w ?? 1) * 100),
+    h: Math.round((selected?.zoom?.h ?? 1) * 100),
+  };
 
   return (
     <main className="editor">
@@ -468,10 +582,21 @@ function EditorApp() {
           <button type="button" data-testid="save" onClick={() => void onSave()}>
             保存
           </button>
+          <button type="button" data-testid="export" disabled={total <= 0 || exporting} onClick={() => void onExport()}>
+            {exporting ? "导出中" : "导出"}
+          </button>
         </div>
       </header>
       <section className="workspace">
-        <PreviewPane frame={frame} canvasRef={canvasRef} />
+        <PreviewPane
+          frame={frame}
+          canvasRef={canvasRef}
+          zoomArmed={zoomArmed}
+          zoomDraft={zoomDraft}
+          onZoomDown={onZoomDown}
+          onZoomMove={onZoomMove}
+          onZoomUp={onZoomUp}
+        />
         <aside className="inspector">
           <h2>素材</h2>
           {project.assets.length === 0 ? <p className="hint">还没有导入视频。</p> : null}
@@ -520,6 +645,49 @@ function EditorApp() {
                   setStatus("已修改出点");
                 }}
               />
+              <h2>画面</h2>
+              <p className="hint" data-testid="zoom-state" data-zoom={selected.zoom ? `${selected.zoom.x},${selected.zoom.y},${selected.zoom.w},${selected.zoom.h}` : ""}>
+                {selected.zoom ? "预览和导出会放大这块区域。" : "在画面上拖一个方框，放大那一块。"}
+              </p>
+              <div className="zoom-actions">
+                <button
+                  type="button"
+                  data-testid="arm-zoom"
+                  className={zoomArmed ? "primary" : undefined}
+                  onClick={() => {
+                    setZoomArmed((armed) => !armed);
+                    setZoomDraft(null);
+                    zoomDrag.current = null;
+                  }}
+                >
+                  {zoomArmed ? "正在框选" : "局部放大"}
+                </button>
+                <button
+                  type="button"
+                  data-testid="clear-zoom"
+                  disabled={!selected.zoom}
+                  onClick={() => {
+                    const clipId = selected.id;
+                    setProject((current) => setZoom(current, clipId, null));
+                    setStatus("已清除局部放大");
+                  }}
+                >
+                  清除放大
+                </button>
+              </div>
+              <NumberField testId="zoom-x" label="区域左 %" value={zoomPercent.x} onCommit={(value) => commitZoom("x", value)} />
+              <NumberField testId="zoom-y" label="区域上 %" value={zoomPercent.y} onCommit={(value) => commitZoom("y", value)} />
+              <NumberField testId="zoom-w" label="区域宽 %" value={zoomPercent.w} onCommit={(value) => commitZoom("w", value)} />
+              <NumberField testId="zoom-h" label="区域高 %" value={zoomPercent.h} onCommit={(value) => commitZoom("h", value)} />
+              <label className="field">
+                <span>渲染效果</span>
+                <select data-testid="effect" value={selected.effect} onChange={(event) => onEffect(event.target.value)}>
+                  <option value="none">无</option>
+                  <option value="dim">变暗</option>
+                  <option value="mono">黑白</option>
+                  <option value="warm">暖色</option>
+                </select>
+              </label>
             </>
           ) : (
             <p className="hint">选择时间线上的片段后可以改入点和出点。</p>
@@ -544,9 +712,21 @@ function EditorApp() {
         <p data-testid="backend" data-ok={backend?.ok ? "true" : "false"}>
           {backend?.message ?? "正在检查 FFmpeg…"}
         </p>
+        <p className="export-path" data-testid="export-output" data-path={exportPath}>
+          {exportPath ? `成片 ${exportPath}` : ""}
+        </p>
       </footer>
     </main>
   );
+}
+
+function dragRect(start: NormPoint, end: NormPoint): NormRect {
+  return {
+    x: Math.min(start.x, end.x),
+    y: Math.min(start.y, end.y),
+    w: Math.abs(start.x - end.x),
+    h: Math.abs(start.y - end.y),
+  };
 }
 
 function sleep(ms: number): Promise<void> {
