@@ -64,6 +64,11 @@ async function handle(pathname: string, req: IncomingMessage, res: ServerRespons
     await runMedia(res, ["probe-still", "--path", asPath(body.path)], "json");
     return;
   }
+  if (pathname === "/api/suggest" && req.method === "POST") {
+    const body = await readJson(req);
+    await runMediaStdin(res, ["suggest"], JSON.stringify(body));
+    return;
+  }
   if (pathname === "/api/fetch-audio" && req.method === "POST") {
     const body = await readJson(req);
     if (typeof body.url !== "string") throw new Error("缺少音乐链接");
@@ -102,6 +107,37 @@ function mediaBin(): string {
     path.join(root, "src-tauri", "target", "debug", name),
   ].filter((candidate) => candidate.length > 0);
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[candidates.length - 1];
+}
+
+function runMediaStdin(res: ServerResponse, args: string[], stdin: string): Promise<void> {
+  const bin = mediaBin();
+  if (!fs.existsSync(bin)) {
+    sendText(res, 503, `找不到解码器 ${bin}。请先 cargo build --manifest-path src-tauri/Cargo.toml --bin sve-media`);
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    child.on("error", (err) => {
+      sendText(res, 500, err.message);
+      resolve();
+    });
+    child.on("close", (code) => {
+      if (code !== 0) {
+        sendText(res, 500, Buffer.concat(stderr).toString("utf8").trim() || `解码器退出 ${code}`);
+        resolve();
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(Buffer.concat(stdout));
+      resolve();
+    });
+    child.stdin?.end(stdin);
+  });
 }
 
 function runMedia(res: ServerResponse, args: string[], kind: "json" | "bin"): Promise<void> {

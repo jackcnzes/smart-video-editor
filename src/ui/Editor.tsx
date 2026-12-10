@@ -45,6 +45,7 @@ import {
 import { addMusic, addOverlay, audioUrlError, deleteMusic, deleteOverlay, overlaysAt, placeOverlay, trimMusic } from "../model/tracks";
 import { WebGLPreview } from "../preview/webglPreview";
 import { fileName, formatTime, stripExtension } from "./format";
+import { ModelCut } from "./ModelCut";
 import { MusicPlayback } from "./MusicPlayback";
 import { NumberField } from "./NumberField";
 import { PreviewPane, type FrameView, type NormPoint, type NormRect } from "./PreviewPane";
@@ -946,6 +947,18 @@ function EditorApp() {
           <button type="button" data-testid="music-url-add" onClick={() => void onMusicUrl()}>
             添加链接
           </button>
+          <ModelCut
+            project={project}
+            disabled={!backend?.ok}
+            onApply={(next, summary) => {
+              setPlaying(false);
+              setProject(next);
+              setSelectedId(next.clips[0]?.id ?? null);
+              setPlayheadMs(0);
+              playheadRef.current = 0;
+              setStatus(summary);
+            }}
+          />
         </aside>
       </section>
       <TimelineView

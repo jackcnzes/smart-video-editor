@@ -1,6 +1,7 @@
 mod commands;
 pub mod export;
 pub mod media;
+pub mod suggest;
 
 pub fn run() {
     tauri::Builder::default()
@@ -13,6 +14,7 @@ pub fn run() {
             commands::probe_audio,
             commands::probe_still,
             commands::fetch_remote_audio,
+            commands::suggest_cut,
             commands::export_movie,
             commands::read_project_file,
             commands::write_project_file,

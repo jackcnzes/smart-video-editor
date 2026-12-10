@@ -63,6 +63,14 @@ export async function probeStill(path: string): Promise<StillInfo> {
   return requestJson<StillInfo>("/api/probe-still", { path });
 }
 
+export async function suggestCut(input: { baseUrl: string; model: string; apiKey: string; prompt: string }): Promise<string> {
+  const result = isTauri()
+    ? await invoke<{ content: string }>("suggest_cut", input)
+    : await requestJson<{ content: string }>("/api/suggest", input);
+  if (!result.content) throw new Error("模型没有返回剪辑决定");
+  return result.content;
+}
+
 export async function fetchRemoteAudio(url: string): Promise<AudioInfo> {
   if (isTauri()) return invoke<AudioInfo>("fetch_remote_audio", { url });
   return requestJson<AudioInfo>("/api/fetch-audio", { url });
