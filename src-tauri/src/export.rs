@@ -30,6 +30,8 @@ struct ProjectFile {
     overlay_assets: Vec<OverlayAssetFile>,
     #[serde(default)]
     overlays: Vec<OverlayClipFile>,
+    #[serde(default)]
+    subtitles: Vec<SubtitleFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +58,14 @@ struct OverlayAssetFile {
     id: String,
     path: String,
     kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubtitleFile {
+    text: String,
+    timeline_in_ms: u64,
+    duration_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +97,29 @@ struct ClipFile {
     zoom: Option<ZoomFile>,
     #[serde(default)]
     effect: Option<String>,
+    #[serde(default)]
+    transition: Option<String>,
+    #[serde(default)]
+    transition_ms: Option<u64>,
+    #[serde(default)]
+    grade: Option<GradeFile>,
+    #[serde(default)]
+    keyframes: Vec<KeyframeFile>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct GradeFile {
+    brightness: f64,
+    contrast: f64,
+    saturation: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyframeFile {
+    time_ms: u64,
+    #[serde(default)]
+    zoom: Option<ZoomFile>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -112,6 +145,10 @@ struct ReadyClip {
     out_ms: u64,
     zoom: Option<ZoomFile>,
     effect: Effect,
+    transition: String,
+    transition_ms: u64,
+    grade: Option<GradeFile>,
+    keyframes: Vec<KeyframeFile>,
 }
 
 pub fn export_project_file(project_path: &str, output: &str) -> Result<ExportReport, String> {
@@ -146,17 +183,27 @@ pub fn export_project_json(project_json: &str, output: &str) -> Result<ExportRep
     let total_ms: u64 = ready.iter().map(|clip| clip.out_ms - clip.in_ms).sum();
     let overlays = prepare_overlays(&project, total_ms, out_w, out_h)?;
     let music = prepare_music(&project, total_ms)?;
-    let plan = if overlays.is_empty() && music.is_empty() {
+    let mut plan = if overlays.is_empty() && music.is_empty() {
         ExportPlan {
             graph: filter_graph(&ready, out_w, out_h)?,
             video_label: "[outv]".into(),
             audio: false,
             overlays,
             music,
+            captions: Vec::new(),
+            caption_seconds: 0.0,
         }
     } else {
         rich_plan(&ready, overlays, music, out_w, out_h)?
     };
+    let _captions = attach_captions(
+        &mut plan,
+        &project.subtitles,
+        &ready,
+        out_w,
+        out_h,
+        total_ms,
+    )?;
     let limit = Duration::from_secs((60 + total_ms / 50).clamp(60, 7200));
     let ffmpeg = media::resolve_tool("ffmpeg")?;
     let captured = media::run_tool_timeout(
@@ -217,6 +264,27 @@ fn prepare_clips(project: &ProjectFile) -> Result<Vec<ReadyClip>, String> {
             out_ms,
             zoom,
             effect: parse_effect(clip.effect.as_deref().unwrap_or("none"))?,
+            transition: match clip.transition.as_deref() {
+                None | Some("cut") => "cut".into(),
+                Some("fade") => "fade".into(),
+                Some("dissolve") => "dissolve".into(),
+                _ => return Err("不支持的转场".into()),
+            },
+            transition_ms: clip.transition_ms.unwrap_or(400).clamp(100, 2000),
+            grade: clip
+                .grade
+                .map(normalize_grade)
+                .filter(|grade| !grade_is_identity(*grade)),
+            keyframes: {
+                let mut frames = clip.keyframes.clone();
+                for frame in &mut frames {
+                    if let Some(zoom) = frame.zoom {
+                        frame.zoom = Some(validate_zoom(zoom)?);
+                    }
+                }
+                frames.sort_by_key(|frame| frame.time_ms);
+                frames
+            },
         });
     }
     Ok(ready)
@@ -253,19 +321,235 @@ fn parse_effect(name: &str) -> Result<Effect, String> {
 fn filter_graph(clips: &[ReadyClip], out_w: u32, out_h: u32) -> Result<String, String> {
     let mut parts = Vec::with_capacity(clips.len() + 1);
     for (index, clip) in clips.iter().enumerate() {
-        let (x, y, w, h) = zoom_crop(clip.zoom, clip.info.width, clip.info.height);
-        let start = clip.in_ms as f64 / 1000.0;
-        let end = clip.out_ms as f64 / 1000.0;
-        parts.push(format!(
-            "[{index}:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,crop={w}:{h}:{x}:{y},scale={out_w}:{out_h}:flags=bilinear,setsar=1,{}[v{index}]",
-            effect_chain(clip.effect)
-        ));
+        parts.extend(clip_filters(index, clip, out_w, out_h));
     }
     let labels: String = (0..clips.len())
         .map(|index| format!("[v{index}]"))
         .collect();
     parts.push(format!("{labels}concat=n={}:v=1:a=0[outv]", clips.len()));
     Ok(parts.join(";"))
+}
+
+fn clip_filters(index: usize, clip: &ReadyClip, out_w: u32, out_h: u32) -> Vec<String> {
+    let extra = extra_filters(clip);
+    if clip.keyframes.is_empty() {
+        let (x, y, w, h) = zoom_crop(clip.zoom, clip.info.width, clip.info.height);
+        let start = clip.in_ms as f64 / 1000.0;
+        let end = clip.out_ms as f64 / 1000.0;
+        let suffix = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(",{extra}")
+        };
+        return vec![format!(
+            "[{index}:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,crop={w}:{h}:{x}:{y},scale={out_w}:{out_h}:flags=bilinear,setsar=1,{}{suffix}[v{index}]",
+            effect_chain(clip.effect)
+        )];
+    }
+    let duration = clip.out_ms - clip.in_ms;
+    let count = (duration / 250).clamp(2, 8);
+    let step = duration / count;
+    let mut parts = Vec::new();
+    let mut labels = String::new();
+    for seg in 0..count {
+        let local_start = seg * step;
+        let local_end = if seg + 1 == count {
+            duration
+        } else {
+            (seg + 1) * step
+        };
+        let mid = local_start + (local_end - local_start) / 2;
+        let (x, y, w, h) = zoom_crop(
+            zoom_at(clip.zoom, &clip.keyframes, mid),
+            clip.info.width,
+            clip.info.height,
+        );
+        let start = (clip.in_ms + local_start) as f64 / 1000.0;
+        let end = (clip.in_ms + local_end) as f64 / 1000.0;
+        parts.push(format!(
+            "[{index}:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,crop={w}:{h}:{x}:{y},scale={out_w}:{out_h}:flags=bilinear,setsar=1,{}[k{index}s{seg}]",
+            effect_chain(clip.effect)
+        ));
+        labels.push_str(&format!("[k{index}s{seg}]"));
+    }
+    let joined = if extra.is_empty() {
+        format!("v{index}")
+    } else {
+        format!("k{index}")
+    };
+    parts.push(format!("{labels}concat=n={count}:v=1:a=0[{joined}]"));
+    if !extra.is_empty() {
+        parts.push(format!("[{joined}]{extra}[v{index}]"));
+    }
+    parts
+}
+
+fn extra_filters(clip: &ReadyClip) -> String {
+    let mut parts = Vec::new();
+    if let Some(grade) = clip.grade {
+        if !grade_is_identity(grade) {
+            parts.push(format!(
+                "eq=brightness={:.3}:contrast={:.3}:saturation={:.3}",
+                grade.brightness, grade.contrast, grade.saturation
+            ));
+        }
+    }
+    if let Some(fade) = fade_filter(clip) {
+        parts.push(fade);
+    }
+    parts.join(",")
+}
+
+fn fade_filter(clip: &ReadyClip) -> Option<String> {
+    if clip.transition == "cut" {
+        return None;
+    }
+    let duration_ms = clip.out_ms - clip.in_ms;
+    let window_ms = clip.transition_ms.min(duration_ms).max(1);
+    let window = window_ms as f64 / 1000.0;
+    if clip.transition == "fade" {
+        return Some(format!("fade=t=in:st=0:d={window:.3}"));
+    }
+    let out_start = ((duration_ms - window_ms) as f64 / 1000.0).max(0.0);
+    Some(format!(
+        "fade=t=in:st=0:d={window:.3},fade=t=out:st={out_start:.3}:d={window:.3}"
+    ))
+}
+
+fn zoom_at(base: Option<ZoomFile>, keyframes: &[KeyframeFile], local_ms: u64) -> Option<ZoomFile> {
+    if keyframes.is_empty() {
+        return base;
+    }
+    if local_ms <= keyframes[0].time_ms {
+        return keyframes[0].zoom;
+    }
+    let last = keyframes.last()?;
+    if local_ms >= last.time_ms {
+        return last.zoom;
+    }
+    let mut index = 1;
+    while index < keyframes.len() && keyframes[index].time_ms < local_ms {
+        index += 1;
+    }
+    let left = &keyframes[index - 1];
+    let right = &keyframes[index];
+    let span = right.time_ms.saturating_sub(left.time_ms).max(1) as f64;
+    let t = (local_ms - left.time_ms) as f64 / span;
+    let from = left.zoom.unwrap_or(ZoomFile {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    });
+    let to = right.zoom.unwrap_or(ZoomFile {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    });
+    let zoom = ZoomFile {
+        x: from.x + (to.x - from.x) * t,
+        y: from.y + (to.y - from.y) * t,
+        w: from.w + (to.w - from.w) * t,
+        h: from.h + (to.h - from.h) * t,
+    };
+    if zoom.x.abs() < 0.0001
+        && zoom.y.abs() < 0.0001
+        && (zoom.w - 1.0).abs() < 0.0001
+        && (zoom.h - 1.0).abs() < 0.0001
+    {
+        None
+    } else {
+        Some(zoom)
+    }
+}
+
+fn normalize_grade(grade: GradeFile) -> GradeFile {
+    GradeFile {
+        brightness: grade.brightness.clamp(-1.0, 1.0),
+        contrast: grade.contrast.clamp(0.0, 2.0),
+        saturation: grade.saturation.clamp(0.0, 2.0),
+    }
+}
+
+fn grade_is_identity(grade: GradeFile) -> bool {
+    grade.brightness.abs() < 0.0001
+        && (grade.contrast - 1.0).abs() < 0.0001
+        && (grade.saturation - 1.0).abs() < 0.0001
+}
+
+fn attach_captions(
+    plan: &mut ExportPlan,
+    subtitles: &[SubtitleFile],
+    clips: &[ReadyClip],
+    width: u32,
+    height: u32,
+    total_ms: u64,
+) -> Result<CaptionCleanup, String> {
+    let active: Vec<&SubtitleFile> = subtitles
+        .iter()
+        .filter(|item| {
+            item.timeline_in_ms < total_ms
+                && item.duration_ms >= 200
+                && !item.text.trim().is_empty()
+        })
+        .collect();
+    if active.is_empty() {
+        return Ok(CaptionCleanup { files: Vec::new() });
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("smart-video-editor-captions-{nanos}"));
+    let base = clips.len() + plan.overlays.len() + plan.music.len();
+    let mut current = plan
+        .video_label
+        .trim_matches(|ch: char| ch == '[' || ch == ']')
+        .to_string();
+    let mut files = Vec::new();
+    let mut extra = Vec::new();
+    for (index, item) in active.iter().enumerate() {
+        let path = crate::caption::write_caption(
+            &dir,
+            &format!("{index}.png"),
+            item.text.trim(),
+            width,
+            height,
+        )?;
+        let input = base + index;
+        let next = format!("cap{index}");
+        let start = item.timeline_in_ms as f64 / 1000.0;
+        let end = (item.timeline_in_ms + item.duration_ms).min(total_ms) as f64 / 1000.0;
+        extra.push(format!("[{input}:v]format=rgba[{next}src]"));
+        extra.push(format!(
+            "[{current}][{next}src]overlay=0:0:enable='between(t\\,{start:.3}\\,{end:.3})':format=auto[{next}]"
+        ));
+        current = next;
+        files.push(path);
+    }
+    plan.graph = format!("{};{}", plan.graph, extra.join(";"));
+    plan.video_label = format!("[{current}]");
+    plan.captions = files.clone();
+    plan.caption_seconds = total_ms as f64 / 1000.0;
+    Ok(CaptionCleanup { files })
+}
+
+struct CaptionCleanup {
+    files: Vec<PathBuf>,
+}
+
+impl Drop for CaptionCleanup {
+    fn drop(&mut self) {
+        let mut dir = None;
+        for path in &self.files {
+            dir = path.parent().map(|parent| parent.to_path_buf());
+            let _ = fs::remove_file(path);
+        }
+        if let Some(dir) = dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 fn effect_chain(effect: Effect) -> &'static str {
@@ -310,6 +594,8 @@ struct ExportPlan {
     audio: bool,
     overlays: Vec<ReadyOverlay>,
     music: Vec<ReadyMusic>,
+    captions: Vec<PathBuf>,
+    caption_seconds: f64,
 }
 
 struct ReadyOverlay {
@@ -462,6 +748,8 @@ fn rich_plan(
         audio,
         overlays,
         music,
+        captions: Vec::new(),
+        caption_seconds: 0.0,
     })
 }
 
@@ -493,6 +781,18 @@ fn plan_args(
     for item in &plan.music {
         args.push("-i".into());
         args.push(media::path_arg(&item.path)?);
+    }
+    for caption in &plan.captions {
+        args.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            "25".into(),
+            "-t".into(),
+            format!("{:.3}", plan.caption_seconds.max(0.1)),
+            "-i".into(),
+            media::path_arg(caption)?,
+        ]);
     }
     args.extend([
         "-filter_complex".into(),
@@ -818,6 +1118,144 @@ mod tests {
         } else {
             (sum / count).sqrt()
         }
+    }
+
+    #[test]
+    fn exports_grade_fade_keyframes_and_a_caption() {
+        let dir = scratch_dir();
+        let blue = dir.join("blue.mp4");
+        let colors = dir.join("colors.mp4");
+        let ffmpeg = media::resolve_tool("ffmpeg").unwrap();
+        assert!(render(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:r=10:d=2",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "mpeg4",
+                "-g",
+                "1",
+                "-q:v",
+                "2",
+                blue.to_str().unwrap()
+            ]
+        ));
+        assert!(render(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=160x180:r=10:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=160x180:r=10:d=2",
+                "-filter_complex",
+                "[0:v][1:v]hstack=inputs=2",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "mpeg4",
+                "-g",
+                "1",
+                "-q:v",
+                "2",
+                colors.to_str().unwrap(),
+            ]
+        ));
+        let info = media::probe_path(blue.to_str().unwrap()).unwrap();
+        let dim = export_clip(
+            &dir,
+            &blue,
+            &info,
+            "dim.mp4",
+            r#","grade":{"brightness":-0.4,"contrast":1,"saturation":1}"#,
+        );
+        let plain = export_clip(&dir, &blue, &info, "plain.mp4", "");
+        let dim_px = average_rgb(&media::decode_rgba_path(&dim, 1000, 640).unwrap());
+        let plain_px = average_rgb(&media::decode_rgba_path(&plain, 1000, 640).unwrap());
+        assert!(
+            dim_px.2 + 30 < plain_px.2,
+            "grade {dim_px:?} was not darker than {plain_px:?}"
+        );
+
+        let faded = export_clip(
+            &dir,
+            &blue,
+            &info,
+            "fade.mp4",
+            r#","transition":"fade","transitionMs":500"#,
+        );
+        let early = average_rgb(&media::decode_rgba_path(&faded, 40, 640).unwrap());
+        let late = average_rgb(&media::decode_rgba_path(&faded, 1000, 640).unwrap());
+        assert!(
+            luma(&early) + 15.0 < luma(&late),
+            "fade start {early:?} was not darker than {late:?}"
+        );
+
+        let color_info = media::probe_path(colors.to_str().unwrap()).unwrap();
+        let moved = export_clip(
+            &dir,
+            &colors,
+            &color_info,
+            "move.mp4",
+            r#","keyframes":[{"timeMs":0,"zoom":null},{"timeMs":2000,"zoom":{"x":0.5,"y":0.25,"w":0.5,"h":0.5}}]"#,
+        );
+        let start_px = average_rgb(&media::decode_rgba_path(&moved, 100, 640).unwrap());
+        let end_px = average_rgb(&media::decode_rgba_path(&moved, 1700, 640).unwrap());
+        assert!(
+            end_px.2 > end_px.0 + 30,
+            "keyframe end was not blue: {end_px:?}"
+        );
+        assert!(
+            end_px.2 > start_px.2 + 20,
+            "keyframe did not move toward blue: start {start_px:?} end {end_px:?}"
+        );
+
+        let caption = dir.join("caption.mp4");
+        let json = format!(
+            r#"{{"version":1,"name":"cap","assets":[{{"id":"a","name":"blue.mp4","path":"{}","durationMs":{},"width":320,"height":180,"frameRate":10}}],"clips":[{{"id":"c","assetId":"a","inMs":0,"outMs":{},"zoom":null,"effect":"none"}}],"subtitles":[{{"id":"s","text":"HI","timelineInMs":0,"durationMs":2000}}]}}"#,
+            escape_path(&blue),
+            info.duration_ms,
+            info.duration_ms
+        );
+        let report = export_project_json(&json, caption.to_str().unwrap())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let frame = media::decode_rgba_path(&report.output, 400, 640).unwrap();
+        assert!(bright_bottom(&frame) > 180, "caption was not drawn");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn export_clip(dir: &Path, video: &Path, info: &MediaInfo, name: &str, extra: &str) -> String {
+        let output = dir.join(name);
+        let json = format!(
+            r#"{{"version":1,"name":"clip","assets":[{{"id":"a","name":"blue.mp4","path":"{}","durationMs":{},"width":{},"height":{},"frameRate":10}}],"clips":[{{"id":"c","assetId":"a","inMs":0,"outMs":{},"zoom":null,"effect":"none"{extra}}}]}}"#,
+            escape_path(video),
+            info.duration_ms,
+            info.width,
+            info.height,
+            info.duration_ms
+        );
+        export_project_json(&json, output.to_str().unwrap())
+            .unwrap_or_else(|err| panic!("{name}: {err}"))
+            .output
+    }
+
+    fn bright_bottom(frame: &media::RgbaFrame) -> u32 {
+        let y0 = frame.height.saturating_sub(50);
+        let mut max = 0;
+        for y in y0..frame.height {
+            for x in frame.width / 4..frame.width * 3 / 4 {
+                let i = ((y * frame.width + x) * 4) as usize;
+                max = max.max(u32::from(frame.rgba[i]));
+            }
+        }
+        max
     }
 
     fn export_case(

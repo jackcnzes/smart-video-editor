@@ -19,9 +19,7 @@ A desktop rough-cut editor. Import a video, trim, split, and reorder clips, zoom
 
 - 按一句话目标做智能粗剪。填写一个 OpenAI 兼容接口、模型名和密钥，模型只返回要保留的片段、入出点、效果和局部放大。程序检查后再替换视频时间线，音乐和贴图留在原处。密钥不写入工程。接口用 https；本机的 http（127.0.0.1 或 localhost）也可以，方便接入本机模型。Ask for a rough cut in one sentence. Fill in an OpenAI-compatible base URL, model name, and key. The model only returns which clips to keep, with in and out points, an effect, and a zoom. The app checks that decision and then replaces the video timeline. Music and stickers stay where they are. The key is not written into the project. The URL is https, or http on this machine (127.0.0.1 or localhost) for a local model.
 
-还没有字幕、转场、调色和关键帧。
-
-Subtitles, transitions, color, and keyframes are not in yet.
+- 字幕、转场、调色和放大关键帧。转场有硬切、淡入和叠化。调色改亮度、对比度和饱和度。关键帧记录片段里不同时间的放大，预览会平滑过渡，导出按时间分成几段。字幕显示在预览下方，并烧进成片。旧工程没有这些字段也能打开。Subtitles, transitions, color, and zoom keyframes. Transitions are a cut, a fade in, or a dissolve. Color changes brightness, contrast, and saturation. A keyframe stores the zoom at a time in the clip; preview moves smoothly and export splits that move into a few steps. Subtitles sit under the preview and are burned into the movie. Older projects without these fields still open.
 
 ## 环境 / Requirements
 
@@ -100,6 +98,6 @@ pnpm e2e
 
 `zoom` is a region of the source frame in 0 to 1 coordinates. When it is absent, the whole frame is used. `effect` is `none`, `dim`, `mono`, or `warm`.
 
-`pnpm e2e` 会生成测试视频，编译解码器，在 Chrome 里走完导入、修剪、剪切、排序、WebGL 预览、JSON 工程往返、局部放大、黑白效果和导出，再导入音乐和贴图，确认贴图没有写进预览纹理，导出的成片带有贴图和音乐，并用一个本机的兼容接口走完智能粗剪。
+`pnpm e2e` 会生成测试视频，编译解码器，在 Chrome 里走完导入、修剪、剪切、排序、WebGL 预览、JSON 工程往返、局部放大、黑白效果和导出，再导入音乐和贴图，确认贴图没有写进预览纹理，导出的成片带有贴图和音乐，并用一个本机的兼容接口走完智能粗剪。最后把亮度调暗再调回，确认画面校验和不变，记下关键帧，并在画面上看到字幕。
 
-`pnpm e2e` generates test videos, builds the decoder, and drives import, trim, split, reorder, WebGL preview, the JSON round trip, regional zoom, the black-and-white effect, and export in Chrome. It then imports music and a sticker, checks that the sticker stays off the preview texture, checks that the exported movie contains the sticker and the music, and runs a smart rough cut against a local compatible endpoint.
+`pnpm e2e` generates test videos, builds the decoder, and drives import, trim, split, reorder, WebGL preview, the JSON round trip, regional zoom, the black-and-white effect, and export in Chrome. It then imports music and a sticker, checks that the sticker stays off the preview texture, checks that the exported movie contains the sticker and the music, and runs a smart rough cut against a local compatible endpoint. It then darkens the grade and restores it, checks that the frame checksum is unchanged, stores a keyframe, and shows a caption on the picture.
