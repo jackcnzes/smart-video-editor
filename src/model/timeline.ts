@@ -1,10 +1,19 @@
-import { fitZoom, isEffect, type Effect, type PictureView, type Zoom } from "./picture";
+import {
+  parseGrade,
+  parseKeyframes,
+  parseSubtitles,
+  parseTransition,
+  parseTransitionMs,
+  plainFinish,
+  type Subtitle,
+} from "./finish";
+import { IDENTITY_GRADE, fadeAt, fitZoom, isEffect, zoomAt, type Effect, type Grade, type Keyframe, type PictureView, type Transition, type Zoom } from "./picture";
 import { emptyTracks, parseTracks, type MusicAsset, type MusicClip, type OverlayAsset, type OverlayClip } from "./tracks";
 
 export const PROJECT_VERSION = 1;
 export const MIN_CLIP_MS = 100;
 
-export type { Effect, PictureView, Zoom };
+export type { Effect, Grade, Keyframe, PictureView, Subtitle, Transition, Zoom };
 
 export type Asset = {
   id: string;
@@ -23,6 +32,10 @@ export type Clip = {
   outMs: number;
   zoom: Zoom | null;
   effect: Effect;
+  transition: Transition;
+  transitionMs: number;
+  grade: Grade | null;
+  keyframes: Keyframe[];
 };
 
 export type { MusicAsset, MusicClip, OverlayAsset, OverlayClip };
@@ -36,6 +49,7 @@ export type Project = {
   music: MusicClip[];
   overlayAssets: OverlayAsset[];
   overlays: OverlayClip[];
+  subtitles: Subtitle[];
 };
 
 export type Location = {
@@ -46,7 +60,7 @@ export type Location = {
 };
 
 export function emptyProject(name = "未命名"): Project {
-  return { version: PROJECT_VERSION, name, assets: [], clips: [], ...emptyTracks() };
+  return { version: PROJECT_VERSION, name, assets: [], clips: [], ...emptyTracks(), subtitles: [] };
 }
 
 export function clipDuration(clip: Clip): number {
@@ -97,6 +111,7 @@ export function importMedia(project: Project, asset: Asset, clipId: string): Pro
     outMs: Math.round(source.durationMs),
     zoom: null,
     effect: "none",
+    ...plainFinish(),
   };
   return {
     ...project,
@@ -150,8 +165,13 @@ export function setEffect(project: Project, clipId: string, effect: Effect): Pro
 
 export function pictureAt(clips: Clip[], timeMs: number): PictureView {
   const located = locateTime(clips, timeMs);
-  if (!located) return { zoom: null, effect: "none" };
-  return { zoom: located.clip.zoom, effect: located.clip.effect };
+  if (!located) return { zoom: null, effect: "none", grade: IDENTITY_GRADE, fade: 0 };
+  return {
+    zoom: zoomAt(located.clip.zoom, located.clip.keyframes, located.localMs),
+    effect: located.clip.effect,
+    grade: located.clip.grade ?? IDENTITY_GRADE,
+    fade: fadeAt(located.clip.transition, located.clip.transitionMs, located.localMs, clipDuration(located.clip)),
+  };
 }
 
 export function splitBlocker(project: Project, timeMs: number): string | null {
@@ -222,12 +242,13 @@ export function parseProject(raw: string): Project {
   const clipIds = new Set(clips.map((clip) => clip.id));
   if (clipIds.size !== clips.length) throw new Error("片段编号重复");
   const tracks = parseTracks(value);
+  const subtitles = parseSubtitles(value.subtitles);
   const usedIds = new Set<string>(clipIds);
-  for (const id of [...tracks.music, ...tracks.overlays].map((clip) => clip.id)) {
+  for (const id of [...tracks.music, ...tracks.overlays, ...subtitles].map((clip) => clip.id)) {
     if (usedIds.has(id)) throw new Error("片段编号重复");
     usedIds.add(id);
   }
-  return { version: PROJECT_VERSION, name: value.name, assets, clips, ...tracks };
+  return { version: PROJECT_VERSION, name: value.name, assets, clips, ...tracks, subtitles };
 }
 
 function parseAsset(value: unknown): Asset {
@@ -256,6 +277,10 @@ function parseClip(value: unknown, assets: Asset[]): Clip {
     outMs: requiredInt(value.outMs, "出点"),
     zoom: parseZoom(value.zoom),
     effect: parseEffect(value.effect),
+    transition: parseTransition(value.transition),
+    transitionMs: parseTransitionMs(value.transitionMs),
+    grade: parseGrade(value.grade),
+    keyframes: parseKeyframes(value.keyframes, parseZoom),
   };
   const asset = assets.find((item) => item.id === clip.assetId);
   if (!asset) throw new Error("片段引用了不存在的素材");

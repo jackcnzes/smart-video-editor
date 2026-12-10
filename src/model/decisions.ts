@@ -1,3 +1,4 @@
+import { plainFinish } from "./finish";
 import { isEffect, type Effect, type Zoom } from "./picture";
 import { MIN_CLIP_MS, type Clip, type Project } from "./timeline";
 
@@ -79,6 +80,7 @@ export function applyDecision(project: Project, decision: CutDecision, newId: (i
       outMs: item.outMs,
       zoom: item.zoom,
       effect: item.effect,
+      ...plainFinish(),
     };
   });
   return { ...project, clips };

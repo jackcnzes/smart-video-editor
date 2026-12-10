@@ -109,6 +109,20 @@ button:focus-visible, input:focus-visible {
   object-fit: fill;
 }
 
+.caption {
+  position: absolute;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 18px;
+  pointer-events: none;
+}
+
 .preview-stage canvas {
   max-width: 100%;
   max-height: 100%;

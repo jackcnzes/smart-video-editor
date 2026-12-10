@@ -1,3 +1,4 @@
+mod caption;
 mod commands;
 pub mod export;
 pub mod media;

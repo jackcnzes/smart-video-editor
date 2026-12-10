@@ -40,6 +40,10 @@ describe("model rough cut", () => {
         outMs: 2000,
         effect: "warm",
         zoom: { x: 0.5, y: 0.25, w: 0.5, h: 0.5 },
+        transition: "cut",
+        transitionMs: 400,
+        grade: null,
+        keyframes: [],
       },
     ]);
     expect(next.music).toEqual(current.music);

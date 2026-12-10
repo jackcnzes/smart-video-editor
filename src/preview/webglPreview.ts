@@ -1,4 +1,4 @@
-import type { Effect, PictureView, Zoom } from "../model/picture";
+import { IDENTITY_GRADE, type Effect, type PictureView, type Zoom } from "../model/picture";
 import { frameChecksum } from "./checksum";
 
 export type PreviewSnapshot = {
@@ -9,7 +9,7 @@ export type PreviewSnapshot = {
   pixel: [number, number, number];
 };
 
-const FULL_FRAME: PictureView = { zoom: null, effect: "none" };
+const FULL_FRAME: PictureView = { zoom: null, effect: "none", grade: IDENTITY_GRADE, fade: 0 };
 
 const VERTEX = `#version 300 es
 in vec2 aPos;
@@ -26,6 +26,8 @@ out vec4 fragColor;
 uniform sampler2D uTex;
 uniform vec4 uCrop;
 uniform int uEffect;
+uniform vec3 uGrade;
+uniform float uFade;
 void main() {
   vec2 uv = (uCrop.x == 0.0 && uCrop.y == 0.0 && uCrop.z == 1.0 && uCrop.w == 1.0)
     ? vUv
@@ -38,6 +40,14 @@ void main() {
     color.rgb = vec3(luma);
   } else if (uEffect == 3) {
     color.rgb = clamp(color.rgb * vec3(1.12, 1.0, 0.82), 0.0, 1.0);
+  }
+  if (!(uGrade.x == 0.0 && uGrade.y == 1.0 && uGrade.z == 1.0)) {
+    vec3 graded = (color.rgb - 0.5) * uGrade.y + 0.5 + uGrade.x;
+    float luma = dot(graded, vec3(0.299, 0.587, 0.114));
+    color.rgb = clamp(mix(vec3(luma), graded, uGrade.z), 0.0, 1.0);
+  }
+  if (uFade > 0.0) {
+    color.rgb *= clamp(1.0 - uFade, 0.0, 1.0);
   }
   fragColor = color;
 }`;
@@ -126,6 +136,10 @@ export class WebGLPreview {
     gl.uniform4f(crop, x, y, w, h);
     const effect = gl.getUniformLocation(this.program, "uEffect");
     gl.uniform1i(effect, effectIndex(this.view.effect));
+    const grade = gl.getUniformLocation(this.program, "uGrade");
+    gl.uniform3f(grade, this.view.grade.brightness, this.view.grade.contrast, this.view.grade.saturation);
+    const fade = gl.getUniformLocation(this.program, "uFade");
+    gl.uniform1f(fade, this.view.fade);
     gl.clearColor(0.05, 0.06, 0.08, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (this.hasFrame) gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

@@ -42,8 +42,10 @@ import {
   type Asset,
   type Project,
 } from "../model/timeline";
+import { addKeyframe, addSubtitle, clearKeyframes, deleteSubtitle, setGrade, setTransition, subtitlesAt } from "../model/finish";
 import { addMusic, addOverlay, audioUrlError, deleteMusic, deleteOverlay, overlaysAt, placeOverlay, trimMusic } from "../model/tracks";
 import { WebGLPreview } from "../preview/webglPreview";
+import { FinishFields } from "./FinishFields";
 import { fileName, formatTime, stripExtension } from "./format";
 import { ModelCut } from "./ModelCut";
 import { MusicPlayback } from "./MusicPlayback";
@@ -128,7 +130,7 @@ function EditorApp() {
   pictureRef.current = picture;
   const pictureKey = `${picture.effect}|${
     picture.zoom ? `${picture.zoom.x},${picture.zoom.y},${picture.zoom.w},${picture.zoom.h}` : ""
-  }`;
+  }|${picture.grade.brightness},${picture.grade.contrast},${picture.grade.saturation}|${picture.fade}`;
   const zoomDrag = useRef<NormPoint | null>(null);
 
   useEffect(() => {
@@ -781,6 +783,7 @@ function EditorApp() {
           onZoomDown={onZoomDown}
           onZoomMove={onZoomMove}
           onZoomUp={onZoomUp}
+          captions={subtitlesAt(project.subtitles, playheadMs).map((item) => item.text)}
           overlays={overlaysAt(project.overlays, playheadMs).map((clip) => {
             const asset = project.overlayAssets.find((item) => item.id === clip.assetId);
             return { id: clip.id, url: asset ? mediaUrl(asset.path) : "", x: clip.x, y: clip.y, w: clip.w, h: clip.h };
@@ -947,6 +950,39 @@ function EditorApp() {
           <button type="button" data-testid="music-url-add" onClick={() => void onMusicUrl()}>
             添加链接
           </button>
+          <FinishFields
+            clip={selected}
+            localMs={selected ? Math.round(locateTime(project.clips, playheadMs)?.localMs ?? 0) : null}
+            subtitles={project.subtitles}
+            onTransition={(transition, transitionMs) => {
+              if (!selected) return;
+              setProject((current) => setTransition(current, selected.id, transition, transitionMs));
+            }}
+            onGrade={(grade) => {
+              if (!selected) return;
+              setProject((current) => setGrade(current, selected.id, grade));
+            }}
+            onAddKeyframe={() => {
+              if (!selected) return;
+              const located = locateTime(project.clips, playheadMs);
+              if (!located || located.clip.id !== selected.id) {
+                setStatus("播放头不在这个片段上");
+                return;
+              }
+              setProject((current) => addKeyframe(current, selected.id, Math.round(located.localMs), selected.zoom));
+              setStatus("已记下这一帧的放大");
+            }}
+            onClearKeyframes={() => {
+              if (!selected) return;
+              setProject((current) => clearKeyframes(current, selected.id));
+            }}
+            onAddSubtitle={(text) => {
+              const id = crypto.randomUUID();
+              setProject((current) => addSubtitle(current, { id, text, timelineInMs: playheadMs, durationMs: 2000 }));
+              setStatus("已加字幕");
+            }}
+            onDeleteSubtitle={(id) => setProject((current) => deleteSubtitle(current, id))}
+          />
           <ModelCut
             project={project}
             disabled={!backend?.ok}

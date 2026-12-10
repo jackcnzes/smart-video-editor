@@ -35,7 +35,18 @@ describe("timeline rough cut", () => {
   it("imports a video as a full-range clip and reuses the same file", () => {
     const project = withClip();
     expect(project.clips).toEqual([
-      { id: "clip-1", assetId: "asset-1", inMs: 0, outMs: 4000, zoom: null, effect: "none" },
+      {
+        id: "clip-1",
+        assetId: "asset-1",
+        inMs: 0,
+        outMs: 4000,
+        zoom: null,
+        effect: "none",
+        transition: "cut",
+        transitionMs: 400,
+        grade: null,
+        keyframes: [],
+      },
     ]);
     const again = importMedia(project, { ...asset, id: "other" }, "clip-2");
     expect(again.assets).toHaveLength(1);

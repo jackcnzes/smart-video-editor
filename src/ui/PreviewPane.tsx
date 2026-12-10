@@ -22,8 +22,9 @@ export function PreviewPane(props: {
   onZoomMove: (point: NormPoint) => void;
   onZoomUp: (point: NormPoint) => void;
   overlays: OverlayView[];
+  captions: string[];
 }) {
-  const { frame, canvasRef, zoomArmed, zoomDraft, onZoomDown, onZoomMove, onZoomUp, overlays } = props;
+  const { frame, canvasRef, zoomArmed, zoomDraft, onZoomDown, onZoomMove, onZoomUp, overlays, captions } = props;
   const box = useDraftBox(canvasRef, zoomDraft);
   return (
     <section className="preview" aria-label="预览">
@@ -62,6 +63,11 @@ export function PreviewPane(props: {
         ) : null}
         {box ? <div className="zoom-box" style={box} /> : null}
         <OverlayImages canvasRef={canvasRef} overlays={overlays} />
+        {captions.map((text, index) => (
+          <p key={`${text}-${index}`} className="caption" data-testid="caption">
+            {text}
+          </p>
+        ))}
       </div>
       <p className="preview-meta">
         {frame.status === "ready" && frame.sourceMs !== null
