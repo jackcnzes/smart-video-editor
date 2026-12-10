@@ -5,6 +5,7 @@ use tauri::ipc::Response;
 
 use crate::export::{self, ExportReport};
 use crate::media::{self, AudioInfo, BackendStatus, MediaInfo, StillInfo};
+use crate::suggest::{self, SuggestReply};
 
 #[tauri::command]
 pub fn media_backend() -> BackendStatus {
@@ -41,6 +42,17 @@ pub fn probe_still(path: String) -> Result<StillInfo, String> {
 #[tauri::command]
 pub fn fetch_remote_audio(url: String) -> Result<AudioInfo, String> {
     media::fetch_audio_url(&url)
+}
+
+#[tauri::command]
+pub fn suggest_cut(
+    base_url: String,
+    model: String,
+    api_key: String,
+    prompt: String,
+) -> Result<SuggestReply, String> {
+    let content = suggest::suggest_cut(&base_url, &model, &api_key, &prompt)?;
+    Ok(SuggestReply { content })
 }
 
 #[tauri::command]

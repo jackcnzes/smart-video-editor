@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use smart_video_editor_lib::export::export_project_file;
@@ -7,6 +7,7 @@ use smart_video_editor_lib::media::{
     backend_status, decode_jpeg_path, decode_rgba_path, encode_frame, fetch_audio_url,
     probe_audio_path, probe_path, probe_still_path,
 };
+use smart_video_editor_lib::suggest::suggest_cut;
 
 fn main() -> ExitCode {
     if let Err(err) = run() {
@@ -69,6 +70,22 @@ fn run() -> Result<(), String> {
             println!("{}", serde_json::to_string(&info).map_err(|err| err.to_string())?);
             Ok(())
         }
+        Some("suggest") => {
+            let mut raw = String::new();
+            io::stdin().read_to_string(&mut raw).map_err(|err| err.to_string())?;
+            if raw.len() > 200_000 {
+                return Err("粗剪请求过大".into());
+            }
+            let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "请求不是 JSON".to_string())?;
+            let content = suggest_cut(
+                value["baseUrl"].as_str().unwrap_or(""),
+                value["model"].as_str().unwrap_or(""),
+                value["apiKey"].as_str().unwrap_or(""),
+                value["prompt"].as_str().unwrap_or(""),
+            )?;
+            println!("{}", serde_json::json!({ "content": content }));
+            Ok(())
+        }
         Some("export") => {
             let project = flag(&args, "project")?;
             let output = flag(&args, "output")?;
@@ -79,7 +96,7 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        _ => Err("用法: sve-media health | probe | frame | thumb | probe-audio | probe-still | fetch-audio | export".into()),
+        _ => Err("用法: sve-media health | probe | frame | thumb | probe-audio | probe-still | fetch-audio | suggest | export".into()),
     }
 }
 
