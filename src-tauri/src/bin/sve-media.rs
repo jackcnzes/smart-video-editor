@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use smart_video_editor_lib::export::export_project_file;
 use smart_video_editor_lib::media::{
-    backend_status, decode_jpeg_path, decode_rgba_path, encode_frame, probe_path,
+    backend_status, decode_jpeg_path, decode_rgba_path, encode_frame, fetch_audio_url,
+    probe_audio_path, probe_path, probe_still_path,
 };
 
 fn main() -> ExitCode {
@@ -50,6 +51,24 @@ fn run() -> Result<(), String> {
             let jpeg = decode_jpeg_path(&path, time_ms, height)?;
             write_stdout(&jpeg)
         }
+        Some("probe-audio") => {
+            let path = flag(&args, "path")?;
+            let info = probe_audio_path(&path)?;
+            println!("{}", serde_json::to_string(&info).map_err(|err| err.to_string())?);
+            Ok(())
+        }
+        Some("probe-still") => {
+            let path = flag(&args, "path")?;
+            let info = probe_still_path(&path)?;
+            println!("{}", serde_json::to_string(&info).map_err(|err| err.to_string())?);
+            Ok(())
+        }
+        Some("fetch-audio") => {
+            let url = flag(&args, "url")?;
+            let info = fetch_audio_url(&url)?;
+            println!("{}", serde_json::to_string(&info).map_err(|err| err.to_string())?);
+            Ok(())
+        }
         Some("export") => {
             let project = flag(&args, "project")?;
             let output = flag(&args, "output")?;
@@ -60,7 +79,7 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        _ => Err("用法: sve-media health | probe | frame | thumb | export".into()),
+        _ => Err("用法: sve-media health | probe | frame | thumb | probe-audio | probe-still | fetch-audio | export".into()),
     }
 }
 

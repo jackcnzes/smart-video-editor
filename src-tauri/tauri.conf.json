@@ -22,7 +22,11 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$HOME/**", "$TEMP/**", "$DOWNLOAD/**", "$VIDEO/**", "$AUDIO/**", "/tmp/**", "/var/folders/**"]
+      }
     }
   },
   "bundle": {

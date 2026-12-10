@@ -4,13 +4,19 @@ import {
   decodeThumb,
   downloadText,
   exportMovie,
+  fetchRemoteAudio,
   isTauri,
   mediaBackend,
+  mediaUrl,
+  pickAudios,
   pickExportPath,
   pickOpenPath,
   pickSavePath,
+  pickStickers,
   pickVideos,
+  probeAudio,
   probeMedia,
+  probeStill,
   readProjectFile,
   stageLocalFile,
   writeProjectFile,
@@ -36,8 +42,10 @@ import {
   type Asset,
   type Project,
 } from "../model/timeline";
+import { addMusic, addOverlay, audioUrlError, deleteMusic, deleteOverlay, overlaysAt, placeOverlay, trimMusic } from "../model/tracks";
 import { WebGLPreview } from "../preview/webglPreview";
 import { fileName, formatTime, stripExtension } from "./format";
+import { MusicPlayback } from "./MusicPlayback";
 import { NumberField } from "./NumberField";
 import { PreviewPane, type FrameView, type NormPoint, type NormRect } from "./PreviewPane";
 import { TimelineView } from "./TimelineView";
@@ -71,8 +79,11 @@ function EditorApp() {
   const [zoomDraft, setZoomDraft] = useState<NormRect | null>(null);
   const [exportPath, setExportPath] = useState("");
   const [exporting, setExporting] = useState(false);
+  const [musicUrl, setMusicUrl] = useState("");
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
+  const musicRef = useRef<HTMLInputElement>(null);
+  const stickerRef = useRef<HTMLInputElement>(null);
   const openRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<WebGLPreview | null>(null);
   const projectRef = useRef(project);
@@ -84,7 +95,17 @@ function EditorApp() {
   playingRef.current = playing;
   const browserDev = import.meta.env.DEV && !isTauri();
   const total = totalDuration(project.clips);
+  const span = Math.max(
+    total,
+    ...project.music.map((clip) => clip.timelineInMs + (clip.outMs - clip.inMs)),
+    ...project.overlays.map((clip) => clip.timelineInMs + clip.durationMs),
+    0,
+  );
+  const spanRef = useRef(span);
+  spanRef.current = span;
   const selected = project.clips.find((clip) => clip.id === selectedId) ?? null;
+  const selectedMusic = project.music.find((clip) => clip.id === selectedId) ?? null;
+  const selectedOverlay = project.overlays.find((clip) => clip.id === selectedId) ?? null;
   const selectedAsset = project.assets.find((asset) => asset.id === selected?.assetId) ?? null;
   const selectedIndex = project.clips.findIndex((clip) => clip.id === selectedId);
 
@@ -206,7 +227,7 @@ function EditorApp() {
       const delta = now - last;
       last = now;
       if (playingRef.current) {
-        const duration = totalDuration(projectRef.current.clips);
+        const duration = spanRef.current;
         const next = playheadRef.current + delta;
         if (next >= duration) {
           playheadRef.current = duration;
@@ -224,8 +245,8 @@ function EditorApp() {
   }, []);
 
   useEffect(() => {
-    if (playheadMs > total) setPlayheadMs(total);
-  }, [playheadMs, total]);
+    if (playheadMs > span) setPlayheadMs(span);
+  }, [playheadMs, span]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) return;
@@ -246,9 +267,12 @@ function EditorApp() {
         setZoomArmed(false);
         setZoomDraft(null);
         zoomDrag.current = null;
-      } else if (event.key === "Backspace" || event.key === "Delete") {
-        const id = projectRef.current.clips.find((clip) => clip.id === selectedId)?.id;
-        if (id) removeClip(id);
+      } else if ((event.key === "Backspace" || event.key === "Delete") && selectedId) {
+        const current = projectRef.current;
+        const id = selectedId;
+        if (current.clips.some((clip) => clip.id === id)) removeClip(id);
+        else if (current.music.some((clip) => clip.id === id)) removeMusic(id);
+        else if (current.overlays.some((clip) => clip.id === id)) removeOverlay(id);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -256,7 +280,7 @@ function EditorApp() {
   }, [selectedId]);
 
   function seek(ms: number) {
-    const duration = totalDuration(projectRef.current.clips);
+    const duration = spanRef.current;
     const next = Math.min(Math.max(0, Math.round(ms)), duration);
     playheadRef.current = next;
     setPlayheadMs(next);
@@ -339,6 +363,112 @@ function EditorApp() {
     setProject((current) => deleteClip(current, id));
     setSelectedId((current) => (current === id ? null : current));
     setStatus("已删除片段");
+  }
+
+  function removeMusic(id: string) {
+    setProject((current) => deleteMusic(current, id));
+    setSelectedId((current) => (current === id ? null : current));
+    setStatus("已删除音乐");
+  }
+
+  function removeOverlay(id: string) {
+    setProject((current) => deleteOverlay(current, id));
+    setSelectedId((current) => (current === id ? null : current));
+    setStatus("已删除贴图");
+  }
+
+  async function importAudioPath(path: string, name: string, originUrl: string | null) {
+    const info = await probeAudio(path);
+    const existing = projectRef.current.musicAssets.find((asset) => asset.path === info.path);
+    const clipId = crypto.randomUUID();
+    setProject((current) =>
+      addMusic(
+        current,
+        existing ?? { id: crypto.randomUUID(), name, path: info.path, durationMs: info.durationMs, originUrl },
+        clipId,
+      ),
+    );
+    setSelectedId(clipId);
+    setStatus(`已加入音乐 ${name}`);
+  }
+
+  async function importStillPath(path: string, name: string) {
+    const info = await probeStill(path);
+    const existing = projectRef.current.overlayAssets.find((asset) => asset.path === info.path);
+    const clipId = crypto.randomUUID();
+    setProject((current) =>
+      addOverlay(
+        current,
+        existing ?? {
+          id: crypto.randomUUID(),
+          name,
+          path: info.path,
+          kind: info.kind,
+          width: info.width,
+          height: info.height,
+          durationMs: info.durationMs,
+        },
+        clipId,
+      ),
+    );
+    setSelectedId(clipId);
+    setStatus(`已加入贴图 ${name}`);
+  }
+
+  async function onMusicFiles(files: File[]) {
+    for (const file of files) {
+      try {
+        const staged = await stageLocalFile(file);
+        await importAudioPath(staged, file.name, null);
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  async function onStickerFiles(files: File[]) {
+    for (const file of files) {
+      try {
+        const staged = await stageLocalFile(file);
+        await importStillPath(staged, file.name);
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  async function onTauriMusic() {
+    try {
+      for (const path of await pickAudios()) await importAudioPath(path, fileName(path), null);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function onTauriStickers() {
+    try {
+      for (const path of await pickStickers()) await importStillPath(path, fileName(path));
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function onMusicUrl() {
+    const url = musicUrl.trim();
+    const problem = audioUrlError(url);
+    if (problem) {
+      setStatus(problem);
+      return;
+    }
+    try {
+      setStatus("正在下载音乐…");
+      const info = await fetchRemoteAudio(url);
+      const name = decodeURIComponent(new URL(url).pathname.split("/").pop() || "音乐");
+      await importAudioPath(info.path, name, url);
+      setMusicUrl("");
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
   }
 
   function onReorder(from: number, insertAt: number) {
@@ -522,10 +652,64 @@ function EditorApp() {
               导入
             </button>
           )}
+          {browserDev ? (
+            <>
+              <button type="button" data-testid="import-music" disabled={!backend?.ok} onClick={() => musicRef.current?.click()}>
+                音乐
+              </button>
+              <input
+                ref={musicRef}
+                className="file-input"
+                data-testid="music-file"
+                type="file"
+                accept=".mp3,.m4a,.wav,.aac,.flac,.ogg,audio/*"
+                multiple
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []);
+                  event.target.value = "";
+                  void onMusicFiles(files);
+                }}
+              />
+              <button type="button" data-testid="import-sticker" disabled={!backend?.ok} onClick={() => stickerRef.current?.click()}>
+                贴图
+              </button>
+              <input
+                ref={stickerRef}
+                className="file-input"
+                data-testid="sticker-file"
+                type="file"
+                accept=".png,.jpg,.jpeg,.webp,.gif,image/*"
+                multiple
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []);
+                  event.target.value = "";
+                  void onStickerFiles(files);
+                }}
+              />
+            </>
+          ) : (
+            <>
+              <button type="button" data-testid="import-music" disabled={!backend?.ok} onClick={() => void onTauriMusic()}>
+                音乐
+              </button>
+              <button type="button" data-testid="import-sticker" disabled={!backend?.ok} onClick={() => void onTauriStickers()}>
+                贴图
+              </button>
+            </>
+          )}
           <button type="button" data-testid="split" disabled={blocker !== null} onClick={onSplit}>
             剪切
           </button>
-          <button type="button" data-testid="delete" disabled={!selected} onClick={() => selected && removeClip(selected.id)}>
+          <button
+            type="button"
+            data-testid="delete"
+            disabled={!selected && !selectedMusic && !selectedOverlay}
+            onClick={() => {
+              if (selected) removeClip(selected.id);
+              else if (selectedMusic) removeMusic(selectedMusic.id);
+              else if (selectedOverlay) removeOverlay(selectedOverlay.id);
+            }}
+          >
             删除
           </button>
           <button type="button" data-testid="nudge-earlier" disabled={selectedIndex <= 0} onClick={() => nudge(-1)}>
@@ -551,7 +735,7 @@ function EditorApp() {
             {playing ? "暂停" : "播放"}
           </button>
           <span className="timecode" data-testid="timecode">
-            {formatTime(playheadMs)} / {formatTime(total)}
+            {formatTime(playheadMs)} / {formatTime(span)}
           </span>
           <NumberField testId="playhead-ms" label="播放头毫秒" value={Math.round(playheadMs)} onCommit={seek} />
         </div>
@@ -596,6 +780,10 @@ function EditorApp() {
           onZoomDown={onZoomDown}
           onZoomMove={onZoomMove}
           onZoomUp={onZoomUp}
+          overlays={overlaysAt(project.overlays, playheadMs).map((clip) => {
+            const asset = project.overlayAssets.find((item) => item.id === clip.assetId);
+            return { id: clip.id, url: asset ? mediaUrl(asset.path) : "", x: clip.x, y: clip.y, w: clip.w, h: clip.h };
+          })}
         />
         <aside className="inspector">
           <h2>素材</h2>
@@ -689,9 +877,75 @@ function EditorApp() {
                 </select>
               </label>
             </>
+          ) : selectedMusic ? (
+            <>
+              <h2>音乐</h2>
+              <NumberField
+                testId="music-start"
+                label="起点毫秒"
+                value={selectedMusic.timelineInMs}
+                onCommit={(timelineInMs) => {
+                  setProject((current) => trimMusic(current, selectedMusic.id, { timelineInMs }));
+                  setStatus("已移动音乐");
+                }}
+              />
+              <NumberField
+                testId="music-gain"
+                label="音量 %"
+                value={Math.round(selectedMusic.gain * 100)}
+                onCommit={(value) => {
+                  setProject((current) => trimMusic(current, selectedMusic.id, { gain: value / 100 }));
+                  setStatus("已调整音量");
+                }}
+              />
+            </>
+          ) : selectedOverlay ? (
+            <>
+              <h2>贴图</h2>
+              <NumberField
+                testId="overlay-x"
+                label="左边 %"
+                value={Math.round(selectedOverlay.x * 100)}
+                onCommit={(value) => {
+                  setProject((current) => placeOverlay(current, selectedOverlay.id, { x: value / 100 }));
+                }}
+              />
+              <NumberField
+                testId="overlay-y"
+                label="上边 %"
+                value={Math.round(selectedOverlay.y * 100)}
+                onCommit={(value) => {
+                  setProject((current) => placeOverlay(current, selectedOverlay.id, { y: value / 100 }));
+                }}
+              />
+              <NumberField
+                testId="overlay-w"
+                label="宽度 %"
+                value={Math.round(selectedOverlay.w * 100)}
+                onCommit={(value) => {
+                  setProject((current) => placeOverlay(current, selectedOverlay.id, { w: value / 100 }));
+                }}
+              />
+              <NumberField
+                testId="overlay-h"
+                label="高度 %"
+                value={Math.round(selectedOverlay.h * 100)}
+                onCommit={(value) => {
+                  setProject((current) => placeOverlay(current, selectedOverlay.id, { h: value / 100 }));
+                }}
+              />
+            </>
           ) : (
             <p className="hint">选择时间线上的片段后可以改入点和出点。</p>
           )}
+          <h2>第三方音乐</h2>
+          <label className="field">
+            <span>https 音乐链接</span>
+            <input data-testid="music-url" value={musicUrl} onChange={(event) => setMusicUrl(event.target.value)} />
+          </label>
+          <button type="button" data-testid="music-url-add" onClick={() => void onMusicUrl()}>
+            添加链接
+          </button>
         </aside>
       </section>
       <TimelineView
@@ -706,7 +960,25 @@ function EditorApp() {
           setProject((current) => trimClip(current, id, patch));
         }}
         onReorder={onReorder}
+        musicLanes={project.music.map((clip) => ({
+          id: clip.id,
+          name: project.musicAssets.find((asset) => asset.id === clip.assetId)?.name ?? "音乐",
+          startMs: clip.timelineInMs,
+          durationMs: clip.outMs - clip.inMs,
+        }))}
+        overlayLanes={project.overlays.map((clip) => ({
+          id: clip.id,
+          name: project.overlayAssets.find((asset) => asset.id === clip.assetId)?.name ?? "贴图",
+          startMs: clip.timelineInMs,
+          durationMs: clip.durationMs,
+        }))}
+        onLaneMove={(kind, id, timelineInMs) => {
+          setProject((current) =>
+            kind === "music" ? trimMusic(current, id, { timelineInMs }) : placeOverlay(current, id, { timelineInMs }),
+          );
+        }}
       />
+      <MusicPlayback clips={project.music} assets={project.musicAssets} playheadMs={playheadMs} playing={playing} />
       <footer className="footer">
         <p data-testid="status">{status}</p>
         <p data-testid="backend" data-ok={backend?.ok ? "true" : "false"}>

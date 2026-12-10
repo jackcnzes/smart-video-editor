@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { parseRgbaFrame, type DecodedFrame } from "../preview/frame";
 
@@ -44,6 +44,49 @@ export type ExportReport = {
   width: number;
   height: number;
 };
+
+export type AudioInfo = { path: string; durationMs: number };
+export type StillInfo = { path: string; width: number; height: number; durationMs: number; kind: "image" | "gif" };
+
+export function mediaUrl(path: string): string {
+  if (isTauri()) return convertFileSrc(path);
+  return `/api/asset?path=${encodeURIComponent(path)}`;
+}
+
+export async function probeAudio(path: string): Promise<AudioInfo> {
+  if (isTauri()) return invoke<AudioInfo>("probe_audio", { path });
+  return requestJson<AudioInfo>("/api/probe-audio", { path });
+}
+
+export async function probeStill(path: string): Promise<StillInfo> {
+  if (isTauri()) return invoke<StillInfo>("probe_still", { path });
+  return requestJson<StillInfo>("/api/probe-still", { path });
+}
+
+export async function fetchRemoteAudio(url: string): Promise<AudioInfo> {
+  if (isTauri()) return invoke<AudioInfo>("fetch_remote_audio", { url });
+  return requestJson<AudioInfo>("/api/fetch-audio", { url });
+}
+
+export async function pickAudios(): Promise<string[]> {
+  const selected = await open({
+    multiple: true,
+    filters: [{ name: "Audio", extensions: ["mp3", "m4a", "wav", "aac", "flac", "ogg"] }],
+  });
+  if (typeof selected === "string") return [selected];
+  if (Array.isArray(selected)) return selected;
+  return [];
+}
+
+export async function pickStickers(): Promise<string[]> {
+  const selected = await open({
+    multiple: true,
+    filters: [{ name: "Sticker", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }],
+  });
+  if (typeof selected === "string") return [selected];
+  if (Array.isArray(selected)) return selected;
+  return [];
+}
 
 export async function exportMovie(projectJson: string, output?: string): Promise<ExportReport> {
   if (isTauri()) {

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tauri::ipc::Response;
 
 use crate::export::{self, ExportReport};
-use crate::media::{self, BackendStatus, MediaInfo};
+use crate::media::{self, AudioInfo, BackendStatus, MediaInfo, StillInfo};
 
 #[tauri::command]
 pub fn media_backend() -> BackendStatus {
@@ -26,6 +26,21 @@ pub fn decode_frame(path: String, time_ms: u64, max_edge: u32) -> Result<Respons
 pub fn decode_thumb(path: String, time_ms: u64, height: u32) -> Result<Response, String> {
     let jpeg = media::decode_jpeg_path(&path, time_ms, height)?;
     Ok(Response::new(jpeg))
+}
+
+#[tauri::command]
+pub fn probe_audio(path: String) -> Result<AudioInfo, String> {
+    media::probe_audio_path(&path)
+}
+
+#[tauri::command]
+pub fn probe_still(path: String) -> Result<StillInfo, String> {
+    media::probe_still_path(&path)
+}
+
+#[tauri::command]
+pub fn fetch_remote_audio(url: String) -> Result<AudioInfo, String> {
+    media::fetch_audio_url(&url)
 }
 
 #[tauri::command]

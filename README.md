@@ -1,8 +1,8 @@
 # 智能剪辑 / Smart Video Editor
 
-桌面粗剪工具。可以导入视频，在时间线上修剪、剪切和排序，对片段做局部放大和渲染效果，用 WebGL 预览，再导出成片。
+桌面粗剪工具。可以导入视频，在时间线上修剪、剪切和排序，对片段做局部放大和渲染效果，加上自己的音乐、一条 https 音乐链接、贴图和 GIF，用 WebGL 预览画面，再导出成片。
 
-A desktop rough-cut editor. Import a video, trim, split, and reorder clips, zoom into a region, apply a render effect, preview it in WebGL, and export a movie.
+A desktop rough-cut editor. Import a video, trim, split, and reorder clips, zoom into a region, apply a render effect, add your own music, an https music link, stickers, and GIFs, preview the picture in WebGL, and export a movie.
 
 ## 现在能做的 / What it does
 
@@ -12,12 +12,14 @@ A desktop rough-cut editor. Import a video, trim, split, and reorder clips, zoom
 - 在预览上拖一个方框，或填写区域百分比，把那一块放大到整个画面。方框会收成和画面相同的宽高比，避免拉变形。Drag a box on the preview, or type the region in percent, to zoom that region to the full frame. The box is fitted to the frame aspect so it does not stretch.
 - 渲染效果：无、变暗、黑白、暖色。效果写在片段上，预览和导出用同一套参数。Render effects: none, dim, black and white, and warm. The effect belongs to the clip, and preview and export use the same parameters.
 - 预览当前画面。FFmpeg 解码出 RGBA，再上传到 WebGL2 纹理。Preview the current frame. FFmpeg decodes RGBA and the app uploads it to a WebGL2 texture.
-- 导出一条 mp4。按时间线顺序拼接片段，带上每个片段的入出点、放大和效果。这一阶段的成片只有画面。Export an mp4. Clips are concatenated in timeline order, with each clip's in and out, zoom, and effect. This phase exports the picture only.
-- 工程是一份 JSON 时间线。没有放大和效果的旧工程仍然能打开。The project file is a JSON timeline. Older projects without zoom or an effect still open.
+- 导入本地音乐（mp3、m4a、wav、aac、flac、ogg），或粘贴一条直接的 https 音频链接。链接会下载到本机，最长 60 秒、最大 80MB。这不是曲库，也不会去抓取音乐平台。Import local music (mp3, m4a, wav, aac, flac, ogg), or paste a direct https audio link. The link is downloaded locally, with a 60 second and 80MB limit. This is not a music catalog, and it does not scrape a music service.
+- 导入贴图和 GIF（png、jpg、webp、gif）。它们铺在预览画面上，播放时 GIF 会动。Import stickers and GIFs (png, jpg, webp, gif). They sit on top of the preview, and a GIF animates while you play.
+- 导出一条 mp4。按时间线顺序拼接片段，带上每个片段的入出点、放大和效果。有音乐时，音乐会铺到成片里，并在画面结束时截断。贴图和 GIF 会烧进画面。没有音乐时，成片仍然只有画面。原视频自带的声音这一阶段不混入。Export an mp4. Clips are concatenated in timeline order, with each clip's in and out, zoom, and effect. When music is present it is mixed into the movie and cut off when the picture ends. Stickers and GIFs are burned into the picture. With no music, the movie is still picture only. Audio from the source video is not mixed in this phase.
+- 工程是一份 JSON 时间线。没有放大、效果、音乐或贴图的旧工程仍然能打开。The project file is a JSON timeline. Older projects without zoom, an effect, music, or stickers still open.
 
-还没有音乐、表情包、GIF，也没有大模型粗剪。
+还没有大模型粗剪。
 
-Music, stickers, GIFs, and model rough-cut are not in yet.
+Model rough-cut is not in yet.
 
 ## 环境 / Requirements
 
@@ -96,6 +98,6 @@ pnpm e2e
 
 `zoom` is a region of the source frame in 0 to 1 coordinates. When it is absent, the whole frame is used. `effect` is `none`, `dim`, `mono`, or `warm`.
 
-`pnpm e2e` 会生成测试视频，编译解码器，在 Chrome 里走完导入、修剪、剪切、排序、WebGL 预览、JSON 工程往返，以及局部放大、黑白效果和导出。
+`pnpm e2e` 会生成测试视频，编译解码器，在 Chrome 里走完导入、修剪、剪切、排序、WebGL 预览、JSON 工程往返、局部放大、黑白效果和导出，再导入音乐和贴图，确认贴图没有写进预览纹理，以及导出的成片带有贴图和音乐。
 
-`pnpm e2e` generates test videos, builds the decoder, and drives import, trim, split, reorder, WebGL preview, the JSON round trip, regional zoom, the black-and-white effect, and export in Chrome.
+`pnpm e2e` generates test videos, builds the decoder, and drives import, trim, split, reorder, WebGL preview, the JSON round trip, regional zoom, the black-and-white effect, and export in Chrome. It then imports music and a sticker, checks that the sticker stays off the preview texture, and checks that the exported movie contains the sticker and the music.
