@@ -103,6 +103,12 @@ button:focus-visible, input:focus-visible {
   pointer-events: none;
 }
 
+.overlay-preview {
+  position: absolute;
+  pointer-events: none;
+  object-fit: fill;
+}
+
 .preview-stage canvas {
   max-width: 100%;
   max-height: 100%;
@@ -156,7 +162,37 @@ button:focus-visible, input:focus-visible {
 .timeline-wrap { min-height: 0; background: #161920; border-top: 1px solid #2c313c; }
 .timeline { height: 100%; overflow: auto; padding: 8px 12px 12px; }
 
-.timeline-content { position: relative; min-height: 168px; }
+.timeline-content { position: relative; min-height: 248px; }
+
+.lane {
+  position: relative;
+  height: 36px;
+  margin-top: 6px;
+  border-radius: 8px;
+  background: #101218;
+}
+.lane-label {
+  position: absolute;
+  left: 6px;
+  top: 9px;
+  color: #9a958a;
+  font-size: 11px;
+}
+.lane-block {
+  position: absolute;
+  top: 4px;
+  height: 28px;
+  padding: 0 8px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 6px;
+  background: #315446;
+  color: #f4efe6;
+  text-align: left;
+  white-space: nowrap;
+  cursor: grab;
+}
+.lane-block.selected { outline: 2px solid #e2a14a; }
 
 .ruler { position: relative; height: 24px; cursor: pointer; color: #9a958a; font-size: 11px; }
 .tick { position: absolute; top: 4px; transform: translateX(-50%); font-variant-numeric: tabular-nums; }

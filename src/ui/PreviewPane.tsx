@@ -11,6 +11,7 @@ export type FrameView = {
 
 export type NormRect = { x: number; y: number; w: number; h: number };
 export type NormPoint = { x: number; y: number };
+export type OverlayView = { id: string; url: string; x: number; y: number; w: number; h: number };
 
 export function PreviewPane(props: {
   frame: FrameView;
@@ -20,8 +21,9 @@ export function PreviewPane(props: {
   onZoomDown: (point: NormPoint) => void;
   onZoomMove: (point: NormPoint) => void;
   onZoomUp: (point: NormPoint) => void;
+  overlays: OverlayView[];
 }) {
-  const { frame, canvasRef, zoomArmed, zoomDraft, onZoomDown, onZoomMove, onZoomUp } = props;
+  const { frame, canvasRef, zoomArmed, zoomDraft, onZoomDown, onZoomMove, onZoomUp, overlays } = props;
   const box = useDraftBox(canvasRef, zoomDraft);
   return (
     <section className="preview" aria-label="预览">
@@ -59,6 +61,7 @@ export function PreviewPane(props: {
           />
         ) : null}
         {box ? <div className="zoom-box" style={box} /> : null}
+        <OverlayImages canvasRef={canvasRef} overlays={overlays} />
       </div>
       <p className="preview-meta">
         {frame.status === "ready" && frame.sourceMs !== null
@@ -70,6 +73,51 @@ export function PreviewPane(props: {
               : "导入视频后在这里预览"}
       </p>
     </section>
+  );
+}
+
+function OverlayImages(props: { canvasRef: RefObject<HTMLCanvasElement | null>; overlays: OverlayView[] }) {
+  const { canvasRef, overlays } = props;
+  const [boxes, setBoxes] = useState<Array<OverlayView & { left: number; top: number; width: number; height: number }>>([]);
+  useLayoutEffect(() => {
+    const place = () => {
+      const canvas = canvasRef.current;
+      const stage = canvas?.parentElement;
+      if (!canvas || !stage) {
+        setBoxes([]);
+        return;
+      }
+      const canvasBox = canvas.getBoundingClientRect();
+      const stageBox = stage.getBoundingClientRect();
+      setBoxes(
+        overlays.map((item) => ({
+          ...item,
+          left: canvasBox.left - stageBox.left + item.x * canvasBox.width,
+          top: canvasBox.top - stageBox.top + item.y * canvasBox.height,
+          width: item.w * canvasBox.width,
+          height: item.h * canvasBox.height,
+        })),
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [canvasRef, overlays]);
+  return (
+    <>
+      {boxes.map((item) => (
+        <img
+          key={item.id}
+          className="overlay-preview"
+          data-testid="overlay-preview"
+          data-id={item.id}
+          src={item.url}
+          alt=""
+          draggable={false}
+          style={{ left: item.left, top: item.top, width: item.width, height: item.height }}
+        />
+      ))}
+    </>
   );
 }
 

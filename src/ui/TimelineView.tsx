@@ -3,6 +3,8 @@ import type { Asset, Clip } from "../model/timeline";
 import { clipDuration } from "../model/timeline";
 import { PX_PER_SECOND, formatTime } from "./format";
 
+export type LaneItem = { id: string; name: string; startMs: number; durationMs: number };
+
 export function TimelineView(props: {
   clips: Clip[];
   assets: Asset[];
@@ -13,8 +15,11 @@ export function TimelineView(props: {
   onSeek: (ms: number) => void;
   onTrim: (id: string, patch: { inMs?: number; outMs?: number }) => void;
   onReorder: (from: number, insertAt: number) => void;
+  musicLanes: LaneItem[];
+  overlayLanes: LaneItem[];
+  onLaneMove: (kind: "music" | "overlay", id: string, timelineInMs: number) => void;
 }) {
-  const { clips, assets, playheadMs, selectedId, thumbs, onSelect, onSeek, onTrim, onReorder } = props;
+  const { clips, assets, playheadMs, selectedId, thumbs, onSelect, onSeek, onTrim, onReorder, musicLanes, overlayLanes, onLaneMove } = props;
   const contentRef = useRef<HTMLDivElement>(null);
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [dropInsert, setDropInsert] = useState<number | null>(null);
@@ -24,7 +29,12 @@ export function TimelineView(props: {
     offsets.push(cursor);
     cursor += clipDuration(clip);
   }
-  const width = Math.max((cursor / 1000) * PX_PER_SECOND + 48, 480);
+  const laneEnd = Math.max(
+    0,
+    ...musicLanes.map((item) => item.startMs + item.durationMs),
+    ...overlayLanes.map((item) => item.startMs + item.durationMs),
+  );
+  const width = Math.max((Math.max(cursor, laneEnd) / 1000) * PX_PER_SECOND + 48, 480);
 
   function seekAt(clientX: number) {
     const content = contentRef.current;
@@ -90,7 +100,7 @@ export function TimelineView(props: {
   }
 
   const ticks: number[] = [];
-  const seconds = Math.max(1, Math.ceil(cursor / 1000));
+  const seconds = Math.max(1, Math.ceil(Math.max(cursor, laneEnd) / 1000));
   for (let second = 0; second <= seconds; second += 1) ticks.push(second);
 
   return (
@@ -167,9 +177,57 @@ export function TimelineView(props: {
             ) : null}
             <div className="playhead" data-testid="playhead" style={{ left: (playheadMs / 1000) * PX_PER_SECOND }} />
           </div>
+          <Lane kind="music" label="音乐" items={musicLanes} selectedId={selectedId} onSelect={onSelect} onMove={onLaneMove} />
+          <Lane kind="overlay" label="贴图" items={overlayLanes} selectedId={selectedId} onSelect={onSelect} onMove={onLaneMove} />
         </div>
       </div>
     </section>
+  );
+}
+
+function Lane(props: {
+  kind: "music" | "overlay";
+  label: string;
+  items: LaneItem[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  onMove: (kind: "music" | "overlay", id: string, timelineInMs: number) => void;
+}) {
+  const { kind, label, items, selectedId, onSelect, onMove } = props;
+  return (
+    <div className="lane" data-testid={`${kind}-lane`}>
+      <span className="lane-label">{label}</span>
+      {items.map((item) => (
+        <button
+          key={item.id}
+          type="button"
+          className={item.id === selectedId ? "lane-block selected" : "lane-block"}
+          data-testid={kind === "music" ? "music-clip" : "overlay-clip"}
+          data-id={item.id}
+          data-timeline-in={item.startMs}
+          data-duration={item.durationMs}
+          style={{ left: 28 + (item.startMs / 1000) * PX_PER_SECOND, width: Math.max((item.durationMs / 1000) * PX_PER_SECOND, 12) }}
+          onPointerDown={(event) => {
+            event.stopPropagation();
+            const startX = event.clientX;
+            const start = item.startMs;
+            const move = (ev: PointerEvent) => {
+              const delta = ((ev.clientX - startX) / PX_PER_SECOND) * 1000;
+              onMove(kind, item.id, Math.max(0, Math.round(start + delta)));
+            };
+            const up = () => {
+              window.removeEventListener("pointermove", move);
+              window.removeEventListener("pointerup", up);
+              onSelect(item.id);
+            };
+            window.addEventListener("pointermove", move);
+            window.addEventListener("pointerup", up);
+          }}
+        >
+          {item.name}
+        </button>
+      ))}
+    </div>
   );
 }
 

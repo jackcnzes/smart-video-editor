@@ -54,6 +54,27 @@ async function handle(pathname: string, req: IncomingMessage, res: ServerRespons
     );
     return;
   }
+  if (pathname === "/api/probe-audio" && req.method === "POST") {
+    const body = await readJson(req);
+    await runMedia(res, ["probe-audio", "--path", asPath(body.path)], "json");
+    return;
+  }
+  if (pathname === "/api/probe-still" && req.method === "POST") {
+    const body = await readJson(req);
+    await runMedia(res, ["probe-still", "--path", asPath(body.path)], "json");
+    return;
+  }
+  if (pathname === "/api/fetch-audio" && req.method === "POST") {
+    const body = await readJson(req);
+    if (typeof body.url !== "string") throw new Error("缺少音乐链接");
+    await runMedia(res, ["fetch-audio", "--url", body.url], "json");
+    return;
+  }
+  if (pathname === "/api/asset" && req.method === "GET") {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    streamAsset(url.searchParams.get("path") ?? "", req, res);
+    return;
+  }
   if (pathname === "/api/export" && req.method === "POST") {
     const body = await readJson(req);
     if (typeof body.projectJson !== "string" || body.projectJson.length === 0) throw new Error("缺少工程");
@@ -112,6 +133,58 @@ function runMedia(res: ServerResponse, args: string[], kind: "json" | "bin"): Pr
       resolve();
     });
   });
+}
+
+const ASSET_TYPES: Record<string, string> = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  wav: "audio/wav",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function streamAsset(rawPath: string, req: IncomingMessage, res: ServerResponse): void {
+  const ext = path.extname(rawPath).slice(1).toLowerCase();
+  const type = ASSET_TYPES[ext];
+  if (!type || !rawPath || rawPath.includes("\0")) {
+    sendText(res, 400, "不能读取这个素材");
+    return;
+  }
+  if (!fs.existsSync(rawPath) || !fs.statSync(rawPath).isFile()) {
+    sendText(res, 404, "找不到素材文件");
+    return;
+  }
+  const stat = fs.statSync(rawPath);
+  const range = req.headers.range;
+  res.setHeader("accept-ranges", "bytes");
+  res.setHeader("content-type", type);
+  if (range) {
+    const match = /bytes=(\d+)-(\d*)/.exec(range);
+    if (!match) {
+      sendText(res, 416, "范围无效");
+      return;
+    }
+    const start = Number(match[1]);
+    const end = match[2] ? Number(match[2]) : stat.size - 1;
+    if (start > end || end >= stat.size) {
+      sendText(res, 416, "范围无效");
+      return;
+    }
+    res.statusCode = 206;
+    res.setHeader("content-range", `bytes ${start}-${end}/${stat.size}`);
+    res.setHeader("content-length", String(end - start + 1));
+    fs.createReadStream(rawPath, { start, end }).pipe(res);
+    return;
+  }
+  res.statusCode = 200;
+  res.setHeader("content-length", String(stat.size));
+  fs.createReadStream(rawPath).pipe(res);
 }
 
 function stageFile(req: IncomingMessage): Promise<string> {

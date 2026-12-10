@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi"];
+const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "wav", "aac", "flac", "ogg"];
+const STILL_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -165,6 +167,118 @@ pub fn decode_jpeg_path(raw: &str, time_ms: u64, height: u32) -> Result<Vec<u8>,
     Ok(captured.stdout)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioInfo {
+    pub path: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StillInfo {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub kind: String,
+}
+
+pub fn probe_audio_path(raw: &str) -> Result<AudioInfo, String> {
+    let path = existing_media(raw)?;
+    let value = ffprobe_json(&path)?;
+    let streams = value["streams"].as_array().ok_or("ffprobe 没有返回流")?;
+    if !streams.iter().any(|stream| stream["codec_type"] == "audio") {
+        return Err("文件里没有音频流".into());
+    }
+    let duration_ms = read_duration_ms(&value)?;
+    if duration_ms < 100 {
+        return Err("音乐太短".into());
+    }
+    Ok(AudioInfo {
+        path: path.display().to_string(),
+        duration_ms,
+    })
+}
+
+pub fn probe_still_path(raw: &str) -> Result<StillInfo, String> {
+    let path = existing_media(raw)?;
+    let ext = extension_of(&path);
+    if !STILL_EXTENSIONS.contains(&ext.as_str()) {
+        return Err("不支持的贴图格式".into());
+    }
+    let value = ffprobe_json(&path)?;
+    let streams = value["streams"].as_array().ok_or("ffprobe 没有返回流")?;
+    let video = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "video")
+        .ok_or("贴图里没有画面")?;
+    let width = json_u32(&video["width"]).ok_or("贴图没有宽度")?;
+    let height = json_u32(&video["height"]).ok_or("贴图没有高度")?;
+    if width == 0 || height == 0 {
+        return Err("贴图尺寸无效".into());
+    }
+    let duration_ms = read_duration_ms(&value).unwrap_or(0);
+    Ok(StillInfo {
+        path: path.display().to_string(),
+        width,
+        height,
+        duration_ms,
+        kind: if ext == "gif" { "gif" } else { "image" }.into(),
+    })
+}
+
+pub fn fetch_audio_url(url: &str) -> Result<AudioInfo, String> {
+    validate_https_url(url)?;
+    let dir = std::env::temp_dir().join("smart-video-editor-audio");
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    let ext = url
+        .split('?')
+        .next()
+        .and_then(|path| Path::new(path).extension())
+        .and_then(|value| value.to_str())
+        .unwrap_or("mp3")
+        .to_ascii_lowercase();
+    let ext = if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+        ext
+    } else {
+        "mp3".into()
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let dest = dir.join(format!("{nanos}.{ext}"));
+    let captured = run_tool_timeout(
+        &resolve_tool("curl")?,
+        &[
+            "-L".into(),
+            "--fail".into(),
+            "--silent".into(),
+            "--show-error".into(),
+            "--max-time".into(),
+            "60".into(),
+            "--max-filesize".into(),
+            "83886080".into(),
+            "-o".into(),
+            path_arg(&dest)?,
+            url.to_string(),
+        ],
+        Duration::from_secs(70),
+    )?;
+    if !captured.status.success() {
+        let _ = std::fs::remove_file(&dest);
+        return Err(stderr_text(&captured.stderr));
+    }
+    match probe_audio_path(&dest.display().to_string()) {
+        Ok(info) => Ok(info),
+        Err(err) => {
+            let _ = std::fs::remove_file(&dest);
+            Err(err)
+        }
+    }
+}
+
 pub fn encode_frame(frame: &RgbaFrame) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(8 + frame.rgba.len());
     bytes.extend_from_slice(&frame.width.to_le_bytes());
@@ -252,6 +366,79 @@ pub(crate) fn validate_video(raw: &str) -> Result<PathBuf, String> {
         return Err("不支持的视频格式".into());
     }
     Ok(path)
+}
+
+pub(crate) fn existing_media(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err("素材路径无效".into());
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        return Err("找不到素材文件".into());
+    }
+    Ok(path)
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn ffprobe_json(path: &Path) -> Result<serde_json::Value, String> {
+    let captured = run_tool(
+        &resolve_tool("ffprobe")?,
+        &[
+            "-v".into(),
+            "error".into(),
+            "-print_format".into(),
+            "json".into(),
+            "-show_streams".into(),
+            "-show_format".into(),
+            path_arg(path)?,
+        ],
+    )?;
+    if !captured.status.success() {
+        return Err(stderr_text(&captured.stderr));
+    }
+    serde_json::from_slice(&captured.stdout).map_err(|err| format!("无法解析 ffprobe 输出: {err}"))
+}
+
+fn read_duration_ms(value: &serde_json::Value) -> Result<u64, String> {
+    let streams = value["streams"].as_array();
+    let from_stream = streams.and_then(|items| {
+        items.iter().find_map(|stream| {
+            stream["duration"]
+                .as_str()
+                .and_then(|text| text.parse::<f64>().ok())
+        })
+    });
+    let duration = from_stream
+        .or_else(|| {
+            value["format"]["duration"]
+                .as_str()
+                .and_then(|text| text.parse::<f64>().ok())
+        })
+        .ok_or("素材没有时长")?;
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err("素材时长无效".into());
+    }
+    Ok((duration * 1000.0).round() as u64)
+}
+
+fn validate_https_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed != url || trimmed.len() < 12 || trimmed.len() > 2000 {
+        return Err("音乐链接无效".into());
+    }
+    if !trimmed.starts_with("https://") {
+        return Err("第三方音乐只接受 https 链接".into());
+    }
+    if trimmed[8..].starts_with('/') || !trimmed[8..].contains('.') {
+        return Err("音乐链接无效".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn path_arg(path: &Path) -> Result<String, String> {
@@ -422,6 +609,14 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
         assert_eq!(&bytes[8..], &frame.rgba[..]);
+    }
+
+    #[test]
+    fn rejects_music_links_that_are_not_https() {
+        let err = fetch_audio_url("http://cdn.example/song.mp3").unwrap_err();
+        assert!(err.contains("https"), "{err}");
+        let err = fetch_audio_url("https:///song.mp3").unwrap_err();
+        assert!(err.contains("无效"), "{err}");
     }
 
     #[test]

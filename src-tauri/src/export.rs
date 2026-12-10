@@ -22,6 +22,52 @@ struct ProjectFile {
     name: String,
     assets: Vec<AssetFile>,
     clips: Vec<ClipFile>,
+    #[serde(default)]
+    music_assets: Vec<MusicAssetFile>,
+    #[serde(default)]
+    music: Vec<MusicClipFile>,
+    #[serde(default)]
+    overlay_assets: Vec<OverlayAssetFile>,
+    #[serde(default)]
+    overlays: Vec<OverlayClipFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MusicAssetFile {
+    id: String,
+    path: String,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MusicClipFile {
+    asset_id: String,
+    in_ms: u64,
+    out_ms: u64,
+    timeline_in_ms: u64,
+    gain: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayAssetFile {
+    id: String,
+    path: String,
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayClipFile {
+    asset_id: String,
+    timeline_in_ms: u64,
+    duration_ms: u64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,12 +144,24 @@ pub fn export_project_json(project_json: &str, output: &str) -> Result<ExportRep
     let out_w = media::even_dim(ready[0].info.width);
     let out_h = media::even_dim(ready[0].info.height);
     let total_ms: u64 = ready.iter().map(|clip| clip.out_ms - clip.in_ms).sum();
-    let graph = filter_graph(&ready, out_w, out_h)?;
+    let overlays = prepare_overlays(&project, total_ms, out_w, out_h)?;
+    let music = prepare_music(&project, total_ms)?;
+    let plan = if overlays.is_empty() && music.is_empty() {
+        ExportPlan {
+            graph: filter_graph(&ready, out_w, out_h)?,
+            video_label: "[outv]".into(),
+            audio: false,
+            overlays,
+            music,
+        }
+    } else {
+        rich_plan(&ready, overlays, music, out_w, out_h)?
+    };
     let limit = Duration::from_secs((60 + total_ms / 50).clamp(60, 7200));
     let ffmpeg = media::resolve_tool("ffmpeg")?;
     let captured = media::run_tool_timeout(
         &ffmpeg,
-        &ffmpeg_args(&ready, &graph, &output_path, "libx264")?,
+        &plan_args(&ready, &plan, &output_path, "libx264")?,
         limit,
     )?;
     if !captured.status.success() {
@@ -115,7 +173,7 @@ pub fn export_project_json(project_json: &str, output: &str) -> Result<ExportRep
         }
         let retry = media::run_tool_timeout(
             &ffmpeg,
-            &ffmpeg_args(&ready, &graph, &output_path, "mpeg4")?,
+            &plan_args(&ready, &plan, &output_path, "mpeg4")?,
             limit,
         )?;
         if !retry.status.success() {
@@ -246,9 +304,170 @@ fn zoom_crop(zoom: Option<ZoomFile>, width: u32, height: u32) -> (u32, u32, u32,
     (x as u32, y as u32, w as u32, h as u32)
 }
 
-fn ffmpeg_args(
+struct ExportPlan {
+    graph: String,
+    video_label: String,
+    audio: bool,
+    overlays: Vec<ReadyOverlay>,
+    music: Vec<ReadyMusic>,
+}
+
+struct ReadyOverlay {
+    path: PathBuf,
+    gif: bool,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    start: f64,
+    end: f64,
+}
+
+struct ReadyMusic {
+    path: PathBuf,
+    in_s: f64,
+    out_s: f64,
+    delay_ms: u64,
+    gain: f64,
+}
+
+fn prepare_overlays(
+    project: &ProjectFile,
+    total_ms: u64,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Vec<ReadyOverlay>, String> {
+    let mut ready = Vec::new();
+    for clip in &project.overlays {
+        if clip.timeline_in_ms >= total_ms || clip.duration_ms < 100 {
+            continue;
+        }
+        let asset = project
+            .overlay_assets
+            .iter()
+            .find(|item| item.id == clip.asset_id)
+            .ok_or("贴图片段引用了不存在的素材")?;
+        let info = media::probe_still_path(&asset.path)?;
+        if clip.w < 0.05 || clip.h < 0.05 || clip.x < 0.0 || clip.y < 0.0 {
+            return Err("贴图位置无效".into());
+        }
+        let mut w = media::even_dim((clip.w * f64::from(out_w)).round().max(2.0) as u32);
+        let mut h = media::even_dim((clip.h * f64::from(out_h)).round().max(2.0) as u32);
+        let x = (clip.x * f64::from(out_w)).round().max(0.0) as u32;
+        let y = (clip.y * f64::from(out_h)).round().max(0.0) as u32;
+        if x + w > out_w {
+            w = media::even_dim(out_w.saturating_sub(x).max(2));
+        }
+        if y + h > out_h {
+            h = media::even_dim(out_h.saturating_sub(y).max(2));
+        }
+        let end_ms = (clip.timeline_in_ms + clip.duration_ms).min(total_ms);
+        ready.push(ReadyOverlay {
+            path: PathBuf::from(info.path),
+            gif: asset.kind == "gif" || info.kind == "gif",
+            x,
+            y,
+            w,
+            h,
+            start: clip.timeline_in_ms as f64 / 1000.0,
+            end: end_ms as f64 / 1000.0,
+        });
+    }
+    Ok(ready)
+}
+
+fn prepare_music(project: &ProjectFile, total_ms: u64) -> Result<Vec<ReadyMusic>, String> {
+    let mut ready = Vec::new();
+    for clip in &project.music {
+        if clip.timeline_in_ms >= total_ms {
+            continue;
+        }
+        let asset = project
+            .music_assets
+            .iter()
+            .find(|item| item.id == clip.asset_id)
+            .ok_or("音乐片段引用了不存在的素材")?;
+        let info = media::probe_audio_path(&asset.path)?;
+        let _ = asset.duration_ms;
+        if clip.out_ms <= clip.in_ms
+            || clip.out_ms - clip.in_ms < 100
+            || clip.out_ms > info.duration_ms.saturating_add(80)
+        {
+            return Err("音乐片段无效".into());
+        }
+        if !(0.0..=1.0).contains(&clip.gain) {
+            return Err("音量无效".into());
+        }
+        ready.push(ReadyMusic {
+            path: PathBuf::from(info.path),
+            in_s: clip.in_ms as f64 / 1000.0,
+            out_s: clip.out_ms.min(info.duration_ms) as f64 / 1000.0,
+            delay_ms: clip.timeline_in_ms,
+            gain: clip.gain,
+        });
+    }
+    Ok(ready)
+}
+
+fn rich_plan(
     clips: &[ReadyClip],
-    graph: &str,
+    overlays: Vec<ReadyOverlay>,
+    music: Vec<ReadyMusic>,
+    out_w: u32,
+    out_h: u32,
+) -> Result<ExportPlan, String> {
+    let mut parts = Vec::new();
+    parts.push(filter_graph(clips, out_w, out_h)?);
+    let mut current = "outv".to_string();
+    for (index, overlay) in overlays.iter().enumerate() {
+        let input = clips.len() + index;
+        let next = format!("lay{index}");
+        parts.push(format!(
+            "[{input}:v]scale={}:{}:flags=bilinear,format=rgba[st{index}]",
+            overlay.w, overlay.h
+        ));
+        parts.push(format!(
+            "[{current}][st{index}]overlay={}:{}:enable='between(t\\,{:.3}\\,{:.3})':format=auto[{next}]",
+            overlay.x, overlay.y, overlay.start, overlay.end
+        ));
+        current = next;
+    }
+    let mut audio = false;
+    if !music.is_empty() {
+        let base = clips.len() + overlays.len();
+        let mut labels = Vec::new();
+        for (index, item) in music.iter().enumerate() {
+            let input = base + index;
+            parts.push(format!(
+                "[{input}:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,volume={:.3},adelay={}:all=1[a{index}]",
+                item.in_s, item.out_s, item.gain, item.delay_ms
+            ));
+            labels.push(format!("[a{index}]"));
+        }
+        if labels.len() == 1 {
+            parts.push(format!("{}anull[outa]", labels[0]));
+        } else {
+            parts.push(format!(
+                "{}amix=inputs={}:duration=longest:normalize=0[outa]",
+                labels.concat(),
+                labels.len()
+            ));
+        }
+        audio = true;
+    }
+    let graph = parts.join(";");
+    Ok(ExportPlan {
+        graph,
+        video_label: format!("[{current}]"),
+        audio,
+        overlays,
+        music,
+    })
+}
+
+fn plan_args(
+    clips: &[ReadyClip],
+    plan: &ExportPlan,
     output: &Path,
     codec: &str,
 ) -> Result<Vec<String>, String> {
@@ -263,13 +482,37 @@ fn ffmpeg_args(
         args.push("-i".into());
         args.push(media::path_arg(&clip.path)?);
     }
+    for overlay in &plan.overlays {
+        if overlay.gif {
+            args.push("-ignore_loop".into());
+            args.push("0".into());
+        }
+        args.push("-i".into());
+        args.push(media::path_arg(&overlay.path)?);
+    }
+    for item in &plan.music {
+        args.push("-i".into());
+        args.push(media::path_arg(&item.path)?);
+    }
     args.extend([
         "-filter_complex".into(),
-        graph.to_string(),
+        plan.graph.clone(),
         "-map".into(),
-        "[outv]".into(),
-        "-an".into(),
+        plan.video_label.clone(),
     ]);
+    if plan.audio {
+        args.extend([
+            "-map".into(),
+            "[outa]".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "160k".into(),
+            "-shortest".into(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
     args.extend(codec_args(codec));
     args.push(media::path_arg(output)?);
     Ok(args)
@@ -335,6 +578,7 @@ fn json_path(raw: &str, must_exist: bool) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use std::process::Command;
+    use std::time::Duration;
 
     #[test]
     fn crop_of_the_right_half_stays_on_even_pixels() {
@@ -420,6 +664,160 @@ mod tests {
             plain_px
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exports_music_and_a_sticker_onto_the_picture() {
+        let dir = scratch_dir();
+        let video = dir.join("blue.mp4");
+        let sticker = dir.join("red.png");
+        let gif = dir.join("green.gif");
+        let tone = dir.join("tone.wav");
+        let ffmpeg = media::resolve_tool("ffmpeg").unwrap();
+        assert!(render(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:r=10:d=2",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "mpeg4",
+                "-g",
+                "1",
+                "-q:v",
+                "2",
+                video.to_str().unwrap()
+            ]
+        ));
+        assert!(render(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=160x90",
+                "-frames:v",
+                "1",
+                sticker.to_str().unwrap()
+            ]
+        ));
+        assert!(render(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=40x40:r=5:d=1",
+                gif.to_str().unwrap()
+            ]
+        ));
+        assert!(render(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                tone.to_str().unwrap()
+            ]
+        ));
+        let info = media::probe_path(video.to_str().unwrap()).unwrap();
+        let audio = media::probe_audio_path(tone.to_str().unwrap()).unwrap();
+        let output = dir.join("with-music.mp4");
+        let json = format!(
+            r#"{{"version":1,"name":"mix","assets":[{{"id":"v","name":"blue.mp4","path":"{}","durationMs":{},"width":320,"height":180,"frameRate":10}}],"clips":[{{"id":"c","assetId":"v","inMs":0,"outMs":{},"zoom":null,"effect":"none"}}],"musicAssets":[{{"id":"s","name":"tone.wav","path":"{}","durationMs":{},"originUrl":null}}],"music":[{{"id":"m","assetId":"s","inMs":0,"outMs":{},"timelineInMs":0,"gain":1}}],"overlayAssets":[{{"id":"p","name":"red.png","path":"{}","kind":"image","width":160,"height":90,"durationMs":0}},{{"id":"g","name":"green.gif","path":"{}","kind":"gif","width":40,"height":40,"durationMs":1000}}],"overlays":[{{"id":"o","assetId":"p","timelineInMs":0,"durationMs":2000,"x":0.25,"y":0.25,"w":0.5,"h":0.5}},{{"id":"og","assetId":"g","timelineInMs":0,"durationMs":1000,"x":0,"y":0,"w":0.125,"h":0.2222}}]}}"#,
+            escape_path(&video),
+            info.duration_ms,
+            info.duration_ms,
+            escape_path(&tone),
+            audio.duration_ms,
+            audio.duration_ms,
+            escape_path(&sticker),
+            escape_path(&gif)
+        );
+        let report = export_project_json(&json, output.to_str().unwrap())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let frame = media::decode_rgba_path(&report.output, 200, 640).unwrap();
+        let center = average_rgb(&frame);
+        assert!(center.0 > center.2 + 40, "sticker was not red: {center:?}");
+        let corner = average_box(&frame, 8, 8, 28, 28);
+        assert!(
+            corner.1 > corner.0 + 15 && corner.1 > corner.2 + 15,
+            "gif was not green: {corner:?}"
+        );
+        assert!(audio_energy(&report.output) > 0.02, "export was silent");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn render(ffmpeg: &Path, tail: &[&str]) -> bool {
+        let mut args = vec!["-y", "-hide_banner", "-loglevel", "error"];
+        args.extend_from_slice(tail);
+        Command::new(ffmpeg)
+            .args(args)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn escape_path(path: &Path) -> String {
+        path.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    }
+
+    fn average_box(
+        frame: &media::RgbaFrame,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> (u32, u32, u32) {
+        let mut r = 0u64;
+        let mut g = 0u64;
+        let mut b = 0u64;
+        let mut n = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * frame.width + x) * 4) as usize;
+                r += u64::from(frame.rgba[i]);
+                g += u64::from(frame.rgba[i + 1]);
+                b += u64::from(frame.rgba[i + 2]);
+                n += 1;
+            }
+        }
+        ((r / n) as u32, (g / n) as u32, (b / n) as u32)
+    }
+
+    fn audio_energy(path: &str) -> f64 {
+        let args = [
+            "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "8000", "-t", "0.4", "-f",
+            "f32le", "pipe:1",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let captured = media::run_tool_timeout(
+            &media::resolve_tool("ffmpeg").unwrap(),
+            &args,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let mut sum = 0.0;
+        let mut count = 0.0;
+        for chunk in captured.stdout.chunks_exact(4) {
+            let sample = f32::from_le_bytes(chunk.try_into().unwrap()) as f64;
+            sum += sample * sample;
+            count += 1.0;
+        }
+        if count == 0.0 {
+            0.0
+        } else {
+            (sum / count).sqrt()
+        }
     }
 
     fn export_case(

@@ -1,4 +1,5 @@
 import { fitZoom, isEffect, type Effect, type PictureView, type Zoom } from "./picture";
+import { emptyTracks, parseTracks, type MusicAsset, type MusicClip, type OverlayAsset, type OverlayClip } from "./tracks";
 
 export const PROJECT_VERSION = 1;
 export const MIN_CLIP_MS = 100;
@@ -24,11 +25,17 @@ export type Clip = {
   effect: Effect;
 };
 
+export type { MusicAsset, MusicClip, OverlayAsset, OverlayClip };
+
 export type Project = {
   version: typeof PROJECT_VERSION;
   name: string;
   assets: Asset[];
   clips: Clip[];
+  musicAssets: MusicAsset[];
+  music: MusicClip[];
+  overlayAssets: OverlayAsset[];
+  overlays: OverlayClip[];
 };
 
 export type Location = {
@@ -39,7 +46,7 @@ export type Location = {
 };
 
 export function emptyProject(name = "未命名"): Project {
-  return { version: PROJECT_VERSION, name, assets: [], clips: [] };
+  return { version: PROJECT_VERSION, name, assets: [], clips: [], ...emptyTracks() };
 }
 
 export function clipDuration(clip: Clip): number {
@@ -214,7 +221,13 @@ export function parseProject(raw: string): Project {
   const clips = value.clips.map((item) => parseClip(item, assets));
   const clipIds = new Set(clips.map((clip) => clip.id));
   if (clipIds.size !== clips.length) throw new Error("片段编号重复");
-  return { version: PROJECT_VERSION, name: value.name, assets, clips };
+  const tracks = parseTracks(value);
+  const usedIds = new Set<string>(clipIds);
+  for (const id of [...tracks.music, ...tracks.overlays].map((clip) => clip.id)) {
+    if (usedIds.has(id)) throw new Error("片段编号重复");
+    usedIds.add(id);
+  }
+  return { version: PROJECT_VERSION, name: value.name, assets, clips, ...tracks };
 }
 
 function parseAsset(value: unknown): Asset {
